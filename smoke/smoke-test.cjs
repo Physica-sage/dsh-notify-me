@@ -31,7 +31,8 @@ const path = require('node:path');
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const SRC = fs.readFileSync(path.join(__dirname, '..', 'lib', 'client.js'), 'utf8');
-const PKG_VERSION = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8')).version;
+const PKG = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+const PKG_VERSION = PKG.version;
 
 function assert(cond, msg) { if (!cond) throw new Error('ASSERT FAILED: ' + msg); }
 
@@ -239,6 +240,20 @@ async function legacyHost() {
   assert(mod.inject.indexOf('uiSession') === -1,
     'uiSession must NOT be a hard inject entry (a missing service would leave the entry pending and fail the web boot audit)');
   console.log('export shape OK: inject=', JSON.stringify(mod.inject));
+
+  // #44: the boot loader reads dsh.client.inject as "arrive these whole client
+  // bundles before mine". A host that stops shipping one of them leaves this
+  // entry pending forever: installed, enabled, host half serving its routes, and
+  // nothing in the page ever runs — no error the page could report. Keep it
+  // empty; the runtime service inject above is this bundle's only gate.
+  {
+    const manifestInject = (PKG.dsh && PKG.dsh.client && PKG.dsh.client.inject) || [];
+    assert(Array.isArray(manifestInject) && manifestInject.length === 0,
+      'package.json dsh.client.inject must stay empty (issue #44) — got ' + JSON.stringify(manifestInject));
+    assert(/var inject = \["sessions", "locale", "slots"\];/.test(SRC),
+      'plugin body still declares exactly the runtime service inject (sessions/locale/slots)');
+    console.log('manifest inject OK: empty');
+  }
 
   mod.apply(host.ctx);
   assert(typeof win.__dshNotifyMe === 'object', 'global api exposed');
@@ -1045,6 +1060,259 @@ async function completionUnreadChannel() {
   assert(host.listeners.status.length === 0, 'sessionStatus unsubscribed after dispose');
 }
 
+// The dock badge counts conversations waiting, not notifications sent: the two
+// channels differ on purpose (an unanswered approval is one conversation even
+// when it was re-announced three times), which is why it reads the same status
+// snapshot the sidebar does instead of the toast path.
+async function dockBadgeChannel() {
+  console.log('\n— dock badge: one number per waiting conversation, nothing to say when unsupported —');
+  const painted = [];
+  const b = bootBundle({
+    extend(sandbox) {
+      sandbox.navigator = {
+        setAppBadge(n) { painted.push(n); },
+        clearAppBadge() { painted.push(0); },
+      };
+    },
+  });
+  const host = buildHost({ withSessionStatus: true, withWorkspace: true });
+  const { mod } = b;
+  const cur = { running: false, displayTitle: '当前会话', retainedBy: { mainView: 1 } };
+  const other = (extra) => Object.assign({ running: false, displayTitle: '另一个', retainedBy: {} }, extra || {});
+
+  mod.apply(host.ctx);
+  host.setList({ ids: ['s1', 's2', 's3'], byId: { s1: cur, s2: other(), s3: other() }, phase: 'ready', projectionsBySession: {} });
+  host.notifyList();
+
+  // A fresh page starts by clearing whatever the last run left on the icon.
+  assert(painted.length === 1 && painted[0] === 0, 'boot clears a stale badge, got ' + JSON.stringify(painted));
+
+  // one finished-unread conversation and one approval: two, not three
+  host.setStatus(new Map([
+    ['s1', statusRow(null, { running: false })],
+    ['s2', statusRow(null, { running: false, completionUnread: true })],
+    ['s3', statusRow(question('question:200', { sessionId: 's3' }), {})],
+  ]));
+  host.notifyStatus();
+  assert(painted[painted.length - 1] === 2, 'two waiting conversations paint 2, got ' + JSON.stringify(painted));
+
+  const before = painted.length;
+  host.notifyStatus();
+  assert(painted.length === before, 'an unchanged count is not repainted, got ' + JSON.stringify(painted));
+
+  // the conversation on screen is already in view
+  host.setStatus(new Map([
+    ['s1', statusRow(question('question:201', { sessionId: 's1' }), {})],
+    ['s2', statusRow(null, { running: false, completionUnread: true })],
+  ]));
+  host.notifyStatus();
+  assert(painted[painted.length - 1] === 1, 'the session on screen never counts, got ' + JSON.stringify(painted));
+
+  // muting the row lowers the number without answering it
+  b.win.__dshNotifyMe.setConfig({ mutedSessions: ['s2'] });
+  assert(painted[painted.length - 1] === 0, 'a muted row is not the badge\'s business, got ' + JSON.stringify(painted));
+
+  // the switch clears it, and the master switch does too
+  b.win.__dshNotifyMe.setConfig({ mutedSessions: [] });
+  assert(painted[painted.length - 1] === 1, 'unmuting brings the conversation back, got ' + JSON.stringify(painted));
+  b.win.__dshNotifyMe.setConfig({ dockBadge: false });
+  assert(painted[painted.length - 1] === 0, 'the switch clears the badge, got ' + JSON.stringify(painted));
+  b.win.__dshNotifyMe.setConfig({ enabled: false });
+  b.win.__dshNotifyMe.setConfig({ dockBadge: true });
+  assert(painted[painted.length - 1] === 0, 'a disabled plugin paints nothing, got ' + JSON.stringify(painted));
+  b.win.__dshNotifyMe.setConfig({ enabled: true });
+  assert(painted[painted.length - 1] === 1, 're-enabling paints the real count again, got ' + JSON.stringify(painted));
+
+  // the test button paints a number and hands control back on its own
+  const tested = b.win.__dshNotifyMe.testBadge(4);
+  assert(painted[painted.length - 1] === 4, 'testBadge paints the number it was given, got ' + JSON.stringify(painted));
+  assert(/4/.test(String(tested)), 'testBadge reports what it painted, got ' + JSON.stringify(tested));
+  assert(b.win.__dshNotifyMe.debug().dockBadgeSupported === true, 'debug() reports the platform support it found');
+
+  for (const c of [...host.cleanups]) c();
+
+  // A host without the Badging API must stay silent, not throw: the alert path
+  // runs through the same snapshot and must not fail because decoration is out.
+  const bare = bootBundle();
+  const bareHost = buildHost({ withSessionStatus: true });
+  bare.mod.apply(bareHost.ctx);
+  bareHost.setList({ ids: ['s1', 's2'], byId: { s1: cur, s2: other() }, phase: 'ready', projectionsBySession: {} });
+  bareHost.notifyList();
+  bareHost.setStatus(new Map([['s2', statusRow(null, { running: false, completionUnread: true })]]));
+  bareHost.notifyStatus();
+  assert(bare.win.__dshNotifyMe.debug().dockBadgeSupported === false, 'no Badging API is reported as unsupported');
+  assert(/unsupported/.test(String(bare.win.__dshNotifyMe.testBadge(1))), 'the test button says so instead of throwing');
+  for (const c of [...bareHost.cleanups]) c();
+}
+
+// The badge runs inside setConfigLocal(), before the settings page swaps in the
+// new config: anything that escapes there leaves the switch showing the old
+// value while storage already holds the new one (issue #62, where a 1.26.0 host
+// both wedged the switch and left the test number on the icon). Neither a host
+// store that throws nor a Badging API that ships only half its surface may
+// reach that call site.
+async function dockBadgeHostFailures() {
+  console.log('\n— dock badge: a throwing host store and a half Badging API stay contained —');
+  const painted = [];
+  const b = bootBundle({
+    extend(sandbox) {
+      sandbox.navigator = {
+        setAppBadge(n) { painted.push(n); },
+        clearAppBadge() { painted.push(0); },
+      };
+    },
+  });
+  const host = buildHost({ withSessionStatus: true, withWorkspace: true });
+  b.mod.apply(host.ctx);
+  host.setStatus(new Map([['s2', statusRow(null, { running: false, completionUnread: true })]]));
+  host.notifyStatus();
+  assert(painted[painted.length - 1] === 1, 'baseline paints the waiting conversation, got ' + JSON.stringify(painted));
+
+  // 1) a store whose getSnapshot throws must not escape the config patch: the
+  //    switch repaints from the returned config, so the caller keeps working
+  const status = host.ctx.uiSession.sessionStatus;
+  const realSnapshot = status.getSnapshot;
+  status.getSnapshot = () => { throw new Error('store exploded'); };
+  let boom = null;
+  let returned = null;
+  try { returned = b.win.__dshNotifyMe.setConfig({ dockBadge: false }); } catch (e) { boom = e; }
+  assert(!boom, 'a throwing status store must not escape setConfig, got ' + (boom && boom.message));
+  assert(returned && returned.dockBadge === false, 'the patch still returns the new config, got ' + JSON.stringify(returned));
+  const dbg = b.win.__dshNotifyMe.debug();
+  assert(/store exploded/.test(String(dbg.dockBadgeError)),
+    'the refusal is recorded for debug(), got ' + JSON.stringify(dbg.dockBadgeError));
+
+  // 2) the failure is not sticky: a healthy store paints again and clears it
+  status.getSnapshot = realSnapshot;
+  b.win.__dshNotifyMe.setConfig({ dockBadge: true });
+  assert(painted[painted.length - 1] === 1, 'the switch paints the real count again, got ' + JSON.stringify(painted));
+  assert(b.win.__dshNotifyMe.debug().dockBadgeError === null, 'a successful repaint clears the recorded error');
+  for (const c of [...host.cleanups]) c();
+
+  // 3) Electron builds ship setAppBadge without clearAppBadge: clearing still
+  //    has to reach the icon, so 0 goes through setAppBadge
+  const halfPainted = [];
+  const half = bootBundle({
+    extend(sandbox) {
+      sandbox.navigator = { setAppBadge(n) { halfPainted.push(n); } };
+    },
+  });
+  const halfHost = buildHost({ withSessionStatus: true, withWorkspace: true });
+  half.mod.apply(halfHost.ctx);
+  halfHost.setStatus(new Map([['s2', statusRow(null, { running: false, completionUnread: true })]]));
+  halfHost.notifyStatus();
+  assert(halfPainted[halfPainted.length - 1] === 1, 'the half API paints through setAppBadge, got ' + JSON.stringify(halfPainted));
+  half.win.__dshNotifyMe.setConfig({ dockBadge: false });
+  assert(halfPainted[halfPainted.length - 1] === 0,
+    'without clearAppBadge the switch still clears with setAppBadge(0), got ' + JSON.stringify(halfPainted));
+  const halfTest = half.win.__dshNotifyMe.testBadge(3);
+  assert(/3/.test(String(halfTest)), 'the test button paints its number, got ' + JSON.stringify(halfTest));
+  half.win.__dshNotifyMe.setConfig({ dockBadge: true });
+  assert(halfPainted[halfPainted.length - 1] === 1 && halfPainted[halfPainted.length - 2] === 3,
+    'the test number goes through setAppBadge and the real count returns after it, got ' + JSON.stringify(halfPainted));
+  for (const c of [...halfHost.cleanups]) c();
+
+  console.log('dock badge containment OK: throwing store recorded, repaint survives, half API clears with setAppBadge(0)');
+}
+
+// A Goal session ends a turn per round: the round driver queues the next turn
+// as soon as the agent goes idle, and an intermediate round usually writes no
+// `goal/change` at all. The host's goal projection is what says whether the job
+// is still going, and the reply-finished channel has to follow it — otherwise a
+// goal that runs all night reports a completion per round.
+async function goalRoundsSilent() {
+  console.log('\n— Goal rounds: a finished turn inside a running goal is not a completion —');
+  const b = bootBundle();
+  const host = buildHost({ withSessionStatus: true, withWorkspace: true });
+  const { mod, events, getTitle } = b;
+  const cur = { running: false, displayTitle: '当前会话', retainedBy: { mainView: 1 } };
+  const goalSession = (running, title) => ({ running: running, displayTitle: title, retainedBy: {} });
+  // Exactly what the host pushes for `SessionProjectionMap.goal`.
+  const goalProjection = (phase) => ({
+    values: { goal: { goal: { id: 'g1', revision: 1, objective: '把整条流水线跑通', phase: phase }, roundsStarted: 2 } },
+    state: 'idle',
+    error: null,
+  });
+  const rows = (phase, running) => ({
+    ids: ['s1', 's2'],
+    byId: { s1: cur, s2: goalSession(running, '长任务') },
+    phase: 'ready',
+    projectionsBySession: phase ? { s2: goalProjection(phase) } : {},
+  });
+
+  mod.apply(host.ctx);
+  b.win.__dshNotifyMe.onEvent = (kind, payload) => events.push({ kind, ...payload });
+  b.doc.hidden = true; b.doc.visibilityState = 'hidden';
+  host.setList(rows('active', true));
+  host.notifyList();
+
+  // 1) the first round ends while the goal is still `active`: no completion
+  host.setStatus(new Map([
+    ['s1', statusRow(null, { running: false })],
+    ['s2', statusRow(null, { running: false, completionUnread: true })],
+  ]));
+  host.notifyStatus();
+  assert(events.filter((e) => e.kind === 'done').length === 0,
+    'a goal round is a step, not an answer, got ' + JSON.stringify(events));
+
+  // 2) the next round starts (the flag clears), and it too ends without news
+  host.setStatus(new Map([
+    ['s1', statusRow(null, { running: false })],
+    ['s2', statusRow(null, { running: true, completionUnread: false })],
+  ]));
+  host.notifyStatus();
+  host.setList(rows('active', false));
+  host.notifyList();
+  host.setStatus(new Map([
+    ['s1', statusRow(null, { running: false })],
+    ['s2', statusRow(null, { running: false, completionUnread: true })],
+  ]));
+  host.notifyStatus();
+  assert(events.filter((e) => e.kind === 'done').length === 0,
+    'a second goal round is still a step, got ' + JSON.stringify(events));
+
+  // 3) the goal completes before its final turn ends: that one reports
+  host.setStatus(new Map([
+    ['s1', statusRow(null, { running: false })],
+    ['s2', statusRow(null, { running: true, completionUnread: false })],
+  ]));
+  host.notifyStatus();
+  host.setList(rows('complete', false));
+  host.notifyList();
+  host.setStatus(new Map([
+    ['s1', statusRow(null, { running: false })],
+    ['s2', statusRow(null, { running: false, completionUnread: true })],
+  ]));
+  host.notifyStatus();
+  const done = events.filter((e) => e.kind === 'done');
+  assert(done.length === 1, 'the round that completed the goal reports once, got ' + JSON.stringify(done));
+  assert(done[0].body === '长任务', 'the goal completion names the session, got ' + JSON.stringify(done[0].body));
+
+  // 4) a projection the page cannot read falls back to alerting: unknown is not
+  //    the same as idle, and swallowing the real one is the worse failure
+  events.length = 0;
+  const noGoal = bootBundle();
+  const host2 = buildHost({ withSessionStatus: true });
+  noGoal.mod.apply(host2.ctx);
+  noGoal.win.__dshNotifyMe.onEvent = (kind, payload) => noGoal.events.push({ kind, ...payload });
+  noGoal.doc.hidden = true; noGoal.doc.visibilityState = 'hidden';
+  host2.setList({ ids: ['s1', 's2'], byId: { s1: cur, s2: goalSession(false, '老宿主') }, phase: 'ready' });
+  host2.notifyList();
+  host2.setStatus(new Map([
+    ['s1', statusRow(null, { running: false })],
+    ['s2', statusRow(null, { running: false, completionUnread: true })],
+  ]));
+  host2.notifyStatus();
+  assert(noGoal.events.filter((e) => e.kind === 'done').length === 1,
+    'a host without goal projections still reports completions');
+  for (const c of [...host2.cleanups]) c();
+
+  for (const c of [...host.cleanups]) c();
+  assert(host.listeners.status.length === 0, 'sessionStatus unsubscribed after dispose');
+  void getTitle;
+  console.log('goal rounds OK: active goal stays quiet, its last round reports, no projection still reports');
+}
+
 // ─────────────── approval quick-decision bridge (1.3.0) ───────────────
 // Action buttons only exist on persistent notifications, so the bundle is
 // dual-context: the exact same bytes also register as a Service Worker whose
@@ -1202,8 +1470,10 @@ async function quickActionsHost() {
   assert(note.title === 'DSH · 审批请求', 'approval toast title, got ' + note.title);
   const acts = note.opts.actions;
   assert(Array.isArray(acts) && acts.length === 2, 'toast carries two actions, got ' + JSON.stringify(acts));
-  assert(acts[0].action === 'approve' && acts[1].action === 'reject', 'action ids are approve/reject');
-  assert(acts[0].title === '同意' && acts[1].title === '拒绝', 'zh button labels, got ' + JSON.stringify(acts));
+  // The page approval card renders the reject button first (left); a toast
+  // that renders approve there trains the opposite click (issue #70).
+  assert(acts[0].action === 'reject' && acts[1].action === 'approve', 'action ids are reject/approve (issue #70)');
+  assert(acts[0].title === '拒绝' && acts[1].title === '同意', 'zh button labels, got ' + JSON.stringify(acts));
   assert(note.opts.data && note.opts.data.key === 'approval:200', 'toast data carries the interaction key');
   assert(note.opts.data.sessionId === 's1', 'toast data carries the session id');
   assert(b.lastNotification() === null, 'no plain constructor toast on the button path');
@@ -1789,6 +2059,486 @@ async function desktopRaiseChannel() {
     + 'hostEnv overrides both ways, and refusals or dead routes are non-fatal');
 }
 
+// ── focus-window.ps1: no minimize fallback, raise via a topmost pulse (#42) ──
+// A non-activated SW_RESTORE only shows the window, and Windows puts it back at
+// its remembered z-order position - the bottom when it was buried - so the old
+// SW_MINIMIZE + SW_RESTORE fallback sank a refused raise instead of surfacing
+// it. The replacement is a short HWND_TOPMOST pulse that drops back to
+// HWND_NOTOPMOST: the window lands at the top of the normal band and the
+// keyboard focus stays where it was. Measured cross-process on Windows 11
+// 26200: a plain SetWindowPos(HWND_TOP) on another process's window is a no-op
+// (it returns true and the z-order does not change), while the pulse moves the
+// window to the top and leaves it there.
+{
+  const focusScript = fs.readFileSync(path.join(__dirname, '..', 'lib', 'focus-window.ps1'));
+  const focusText = focusScript.toString('utf8');
+  const nonAscii = focusScript.filter((b) => b > 127).length;
+  assert(nonAscii === 0, 'focus-window.ps1 stays ASCII for Windows PowerShell 5.1, got ' + nonAscii + ' high bytes');
+  assert(!focusText.includes('SW_MINIMIZE'), 'focus-window.ps1 no longer minimizes the window to raise it (#42)');
+  const raise = focusText.indexOf('SetWindowPos($hwnd, [FocusNative]::HWND_TOPMOST');
+  const drop = focusText.indexOf('SetWindowPos($hwnd, [FocusNative]::HWND_NOTOPMOST');
+  assert(raise !== -1, 'the refused-focus path raises with HWND_TOPMOST');
+  assert(drop !== -1 && drop > raise, 'the topmost pulse drops back to HWND_NOTOPMOST right after the raise');
+  console.log('focus-window.ps1 OK: no minimize/restore retry, ASCII only, raise is a topmost pulse (#42)');
+}
+
+// ── macOS native toast: collect a click even while DSH is already frontmost ──
+// Clicking a banner raises DSH with dsh://open; when the app is already the
+// frontmost one that activates nothing, so the page never receives a focus
+// event and the focus-only read in onPageFocus() cannot see the host's click
+// file. The macOS channel therefore polls the host while a native toast is
+// outstanding, mirroring startWinPoll() for Windows approval toasts. This case
+// boots the macOS desktop, raises a native attention toast for a background
+// session, and answers the next probe with the click the helper would have
+// written — without ever firing a window focus event.
+async function macNativeClickPoll() {
+  console.log('\n— macOS native toast: a frontmost click is collected by the poll —');
+  const MAC_ROUTE = '/__dsh-notify-me/mac-notify';
+  const state = { click: null, gets: 0, posts: 0 };
+  const stub = (url, opts) => {
+    const u = String(url);
+    const method = (opts && opts.method) || 'GET';
+    if (u.indexOf(MAC_ROUTE) !== -1) {
+      if (method === 'GET') {
+        state.gets += 1;
+        return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, enabled: true, click: state.click }) });
+      }
+      state.posts += 1;
+      // A {remove} POST withdraws a toast; it is not a click. Only a real post
+      // arms the click the next probe in the poll below answers with.
+      let body = {};
+      try { body = opts && opts.body ? JSON.parse(opts.body) : {}; } catch (e) { body = {}; }
+      if (!body || !body.remove) state.click = { sessionId: 's2', at: Date.now() };
+      return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({ ok: true, detail: 'OK' }) });
+    }
+    return Promise.resolve({ ok: false, status: 404, json: () => Promise.resolve({}) });
+  };
+  const b = bootBundle({
+    extend(sandbox) {
+      sandbox.location = { origin: 'dsh-app://app', protocol: 'dsh-app:' };
+      sandbox.navigator = { ...(sandbox.navigator || {}), userAgent: MAC_UA };
+      sandbox.fetch = stub;
+    },
+  });
+  const host = buildHost({ withSessionStatus: true, withWorkspace: true });
+  b.mod.apply(host.ctx);
+  await sleep(40); // let the boot-time mac probe settle
+  assert(b.win.__dshNotifyMe.debug().macNative === true,
+    'the helper route is reported enabled, got ' + JSON.stringify(b.win.__dshNotifyMe.debug().macNative));
+
+  // A background session raises an attention toast through the helper. The
+  // page stays visible and focused — the state that produces the bug — and no
+  // focus event is delivered after this point.
+  host.setList({ ids: ['s1', 's2'], byId: {
+    s1: { displayTitle: '当前会话', retainedBy: { mainView: 1 } },
+    s2: { displayTitle: '后台任务', retainedBy: {} },
+  }, phase: 'ready' });
+  host.notifyList();
+  host.setStatus(new Map([['s2', statusRow(question('question:mac-poll', { sessionId: 's2' }))]]));
+  host.notifyStatus();
+  assert(state.posts === 1, 'the attention alert went out through the helper, got ' + state.posts);
+
+  // No setWindowFocus() here: the poll is the only trigger.
+  await sleep(1200);
+  assert(host.opened.indexOf('s2') !== -1,
+    'the poll selected the alerted session without a focus event, opened=' + JSON.stringify(host.opened));
+  const getsAtClick = state.gets;
+  await sleep(1200);
+  assert(state.gets === getsAtClick,
+    'the poll stops after the click is consumed, got ' + state.gets + ' vs ' + getsAtClick);
+
+  for (const c of [...host.cleanups]) c();
+  console.log('macOS click poll OK: a frontmost click switches via the poll, then the poll stops');
+}
+
+// ── macOS helper diagnostics: an unbuilt helper is named, not reported sent ──
+// The second half of #75: the helper is usually compiled after DSH is already
+// running, so the host route has nothing to spawn. The page used to fall back
+// to new Notification() — which the macOS desktop shell drops without a word —
+// while the settings page still said "sent". The row and the test button now
+// name the real reason, and pressing the button re-probes, so a helper built
+// while the window is open is picked up without restarting DSH.
+async function macHelperDiagnostics() {
+  console.log('\n— macOS helper diagnostics: unbuilt helper is named, not reported sent —');
+  const MAC_ROUTE = '/__dsh-notify-me/mac-notify';
+  const state = { gets: 0, posts: 0, enabled: false, reason: 'helper-missing' };
+  const reply = (status, body) => Promise.resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    json: () => Promise.resolve(body),
+  });
+  const stub = (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    if (String(url).indexOf(MAC_ROUTE) === -1) return reply(404, {});
+    if (method === 'GET') {
+      state.gets += 1;
+      return reply(200, { ok: true, enabled: state.enabled, reason: state.reason, click: null });
+    }
+    state.posts += 1;
+    return reply(200, { ok: true, detail: 'OK' });
+  };
+  const boot = settingsBoot(null, null, {
+    withNotification: true,
+    advanced: true,
+    fetch: stub,
+    seed(sandbox) {
+      sandbox.location = { origin: 'dsh-app://app', protocol: 'dsh-app:' };
+      sandbox.navigator = { ...(sandbox.navigator || {}), userAgent: MAC_UA };
+    },
+  });
+  await sleep(40); // the settings page probes once on mount
+  const text = boot.renderNow();
+  assert(text.indexOf('macOS 通知助手') !== -1, 'the helper row renders on the desktop, got ' + text);
+  assert(text.indexOf('未编译（bash macos/build.sh）') !== -1,
+    'the row says the helper is not built, got ' + text);
+  assert(boot.debugNow().macNativeLast === null, 'a missing helper has no last run to show');
+
+  const button = boot.find((n) => n.props && typeof n.props.onClick === 'function'
+    && Array.isArray(n.children) && n.children[0] === '测试「需要你」');
+  assert(button, 'the test button renders');
+  const getsBefore = state.gets;
+  button.props.onClick();
+  await sleep(40);
+  assert(state.gets > getsBefore, 'pressing the button re-probes the host, got ' + state.gets);
+  const refused = boot.renderNow();
+  assert(refused.indexOf('没找到 macOS 助手') !== -1,
+    'the button names the missing helper instead of a generic failure, got ' + refused);
+  assert(refused.indexOf('已发送测试提醒') === -1, 'no "sent" verdict survives a missing helper');
+
+  // Once the helper exists the same button posts for real: the message is not
+  // sticky after a rebuild.
+  state.enabled = true;
+  state.reason = null;
+  button.props.onClick();
+  await sleep(40);
+  assert(state.posts === 1, 'the rebuilt helper gets the test toast, got ' + state.posts);
+  const sent = boot.renderNow();
+  assert(sent.indexOf('已发送测试提醒') !== -1, 'a reachable helper reports the test as sent, got ' + sent);
+  assert(sent.indexOf('已就绪') !== -1, 'the row flips to ready after the rebuild, got ' + sent);
+  boot.cleanup();
+
+  console.log('macOS helper diagnostics OK: missing helper named in the row and the button, ready after rebuild');
+}
+
+// ── Windows native approval toast: a body click raises the window ───────────
+// The body click is recorded by the HKCU protocol handler, which then launches
+// dsh://open; that launch cannot raise a minimized or tray-hidden window on
+// Windows (issue #40). While an approval is open the page polls the host, so the
+// click comes back as an open action and must go through the host focus route —
+// the only channel that actually brings the window forward.
+async function winNativeToastClick() {
+  console.log('\n— Windows native approval toast: a body click raises the window —');
+  const WIN_ROUTE = '/__dsh-notify-me/win-toast';
+  const state = { actions: [], gets: 0, posts: 0, raises: 0 };
+  const reply = (status, body) => Promise.resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    json: () => Promise.resolve(body),
+  });
+  const stub = (url, opts) => {
+    const u = String(url);
+    const method = (opts && opts.method) || 'GET';
+    if (u.indexOf(WIN_ROUTE) !== -1) {
+      if (method === 'GET') {
+        state.gets += 1;
+        const actions = state.actions;
+        state.actions = [];
+        return reply(200, { ok: true, enabled: true, actions });
+      }
+      state.posts += 1;
+      return reply(200, { ok: true, enabled: true, id: 'h1', token: 'tok-1' });
+    }
+    if (u.indexOf(FOCUS_ROUTE) !== -1) {
+      state.raises += 1;
+      return reply(200, { ok: true, focused: true, platform: 'win32' });
+    }
+    return reply(404, { ok: false });
+  };
+  const b = bootBundle({
+    withNotification: true,
+    extend(sandbox) {
+      sandbox.location = { origin: 'dsh-app://app', protocol: 'dsh-app:' };
+      sandbox.navigator = { ...(sandbox.navigator || {}), userAgent: WINDOWS_UA };
+      sandbox.fetch = stub;
+    },
+  });
+  const host = buildHost({ withSessionStatus: true, withWorkspace: true });
+  b.mod.apply(host.ctx);
+  await sleep(40); // let the boot probe learn that the host can post native toasts
+  assert(b.win.__dshNotifyMe.debug().winNative === true,
+    'the host route is reported enabled, got ' + JSON.stringify(b.win.__dshNotifyMe.debug().winNative));
+
+  // The window is minimized to the tray: the page is hidden, and the approval
+  // lands as a native toast instead of a Notification object.
+  b.doc.hidden = true;
+  b.doc.visibilityState = 'hidden';
+  host.setList({
+    ids: ['s1', 's2'],
+    byId: { s1: { displayTitle: '当前会话', retainedBy: { mainView: 1 } }, s2: { displayTitle: '后台任务', retainedBy: {} } },
+    phase: 'ready',
+  });
+  host.notifyList();
+  host.setStatus(new Map([['s2', statusRow(approval('approval:win:1', {
+    sessionId: 's2',
+    answer: () => Promise.resolve({ decision: 'allowed-once' }),
+  }))]]));
+  host.notifyStatus();
+  assert(state.posts === 1, 'the approval went out as one native toast, got ' + state.posts);
+
+  // The user clicks the toast body. The protocol handler recorded it; the next
+  // poll must hand it to the page, which raises through the host route before
+  // switching the alerted session.
+  state.actions.push({ action: 'open', sessionId: 's2' });
+  await sleep(1800);
+  assert(state.raises === 1, 'the body click posts to the focus route once, got ' + state.raises);
+  assert(host.opened.indexOf('s2') !== -1,
+    'the click still switches the alerted session, opened=' + JSON.stringify(host.opened));
+  assert(b.win.__dshNotifyMe.debug().raiseLast === 'focused',
+    'debug() records the raise verdict, got ' + b.win.__dshNotifyMe.debug().raiseLast);
+
+  // A body click without a session is still a raise request; there is simply no
+  // conversation to select.
+  const openedBefore = host.opened.length;
+  state.actions.push({ action: 'open', sessionId: '' });
+  await sleep(1800);
+  assert(state.raises === 2, 'a no-session body click also raises, got ' + state.raises);
+  assert(host.opened.length === openedBefore,
+    'a no-session body click selects nothing, opened=' + JSON.stringify(host.opened));
+
+  for (const c of [...host.cleanups]) c();
+  console.log('Windows native toast OK: a body click raises via the host route, with or without a session');
+}
+
+// ── #64: the button-less alerts ("needs you", "reply finished") are native too.
+// They carry no approval key, so nothing used to poll the host for the click on
+// their body — the alert appeared and that was the end of it. A click is one
+// action, so the poll stops as soon as the host hands one back.
+async function winNativeButtonless() {
+  console.log('\n— Windows native toast: button-less alerts come back too —');
+  const WIN_ROUTE = '/__dsh-notify-me/win-toast';
+  const state = { actions: [], gets: 0, posts: [], raises: 0, reject: 0 };
+  const reply = (status, body) => Promise.resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    json: () => Promise.resolve(body),
+  });
+  const stub = (url, opts) => {
+    const u = String(url);
+    const method = (opts && opts.method) || 'GET';
+    if (u.indexOf(WIN_ROUTE) !== -1) {
+      if (method === 'GET') {
+        state.gets += 1;
+        const actions = state.actions;
+        state.actions = [];
+        return reply(200, { ok: true, enabled: true, actions });
+      }
+      const sent = JSON.parse(opts.body);
+      state.posts.push(sent);
+      if (state.reject > 0) {
+        state.reject -= 1;
+        return reply(500, { ok: false });
+      }
+      return reply(200, { ok: true, enabled: true, id: 'h' + state.posts.length, token: sent.approvalKey ? 'tok' : '' });
+    }
+    if (u.indexOf(FOCUS_ROUTE) !== -1) {
+      state.raises += 1;
+      return reply(200, { ok: true, focused: true, platform: 'win32' });
+    }
+    return reply(404, { ok: false });
+  };
+  const b = bootBundle({
+    withNotification: true,
+    extend(sandbox) {
+      sandbox.location = { origin: 'dsh-app://app', protocol: 'dsh-app:' };
+      sandbox.navigator = { ...(sandbox.navigator || {}), userAgent: WINDOWS_UA };
+      sandbox.fetch = stub;
+    },
+  });
+  const host = buildHost({ withSessionStatus: true, withWorkspace: true });
+  b.mod.apply(host.ctx);
+  await sleep(40);
+  b.doc.hidden = true;
+  b.doc.visibilityState = 'hidden';
+  host.setList({
+    ids: ['s1', 's2'],
+    byId: { s1: { displayTitle: '当前会话', retainedBy: { mainView: 1 } }, s2: { displayTitle: '后台任务', retainedBy: {} } },
+    phase: 'ready',
+  });
+  host.notifyList();
+  host.setStatus(new Map([['s2', statusRow(question('question:win:9', { sessionId: 's2' }))]]));
+  host.notifyStatus();
+  assert(state.posts.length === 1, 'the question went out as one native toast, got ' + state.posts.length);
+  assert(state.posts[0].approvalKey === '', 'a question toast carries no approval key');
+  assert(state.posts[0].persist === false, 'the default policy lets the platform close the toast');
+
+  // No buttons means no token, and no token used to mean no poll: the click on
+  // that toast was recorded by the handler and never read back.
+  await sleep(1600);
+  assert(state.gets >= 2, 'a button-less toast still probes the host for a click, got ' + state.gets);
+  state.actions.push({ action: 'open', sessionId: 's2' });
+  await sleep(1800);
+  assert(state.raises === 1, 'the body click raises the window once, got ' + state.raises);
+  assert(host.opened.indexOf('s2') !== -1,
+    'the click switches the alerted session, opened=' + JSON.stringify(host.opened));
+  const getsAfterClick = state.gets;
+  await sleep(1800);
+  assert(state.gets === getsAfterClick,
+    'one click ends the poll, went from ' + getsAfterClick + ' to ' + state.gets + ' probes');
+
+  // "never close" now rides on the toast scenario: the platform has to keep it
+  // up, because the page cannot hold a native toast the way it holds a Notification.
+  b.win.__dshNotifyMe.setConfig({ autoDismiss: 'never' });
+  b.win.__dshNotifyMe.test('done');
+  const done = state.posts[state.posts.length - 1];
+  assert(state.posts.length === 2 && done.persist === true,
+    '"never close" asks the host to keep the done toast up, got ' + JSON.stringify(done && done.persist));
+
+  // The route can die between the probe and the post (a crashed shell, a script
+  // that stopped being installed). The alert must not vanish with it.
+  state.reject = 1;
+  b.win.__dshNotifyMe.test('done');
+  await sleep(80);
+  assert(state.posts.length === 3, 'the failed post was still attempted, got ' + state.posts.length);
+  const fallback = b.lastNotification();
+  assert(fallback, 'a refused native toast falls back to the page channel');
+  assert(String(fallback.title).length > 0, 'the fallback carries the alert title, got ' + fallback.title);
+
+  for (const c of [...host.cleanups]) c();
+  console.log('button-less native toast OK: the click comes back, the poll stops, a refused post falls back');
+}
+
+// ── #72: a wait answered somewhere else (DSH Go over Remote/Relay) has to take
+// the native toast with it. The phone's decision reaches this page only as the
+// pending interaction leaving the uiSession snapshot, so no button here ever ran
+// decidePending(). The teardown pass used to close service-worker notifications
+// only; the WinRT toast was posted with scenario="reminder", which Windows never
+// folds away on its own, so it sat there until something else removed it.
+async function winNativeSettledElsewhere() {
+  console.log('\n— #72: a wait settled on another client withdraws its native toast —');
+  const WIN_ROUTE = '/__dsh-notify-me/win-toast';
+  const state = { gets: 0, posts: [] };
+  const reply = (status, body) => Promise.resolve({
+    ok: status >= 200 && status < 300,
+    status,
+    json: () => Promise.resolve(body),
+  });
+  const stub = (url, opts) => {
+    const u = String(url);
+    const method = (opts && opts.method) || 'GET';
+    if (u.indexOf(WIN_ROUTE) !== -1) {
+      if (method === 'GET') {
+        state.gets += 1;
+        return reply(200, { ok: true, enabled: true, actions: [] });
+      }
+      const sent = JSON.parse(opts.body);
+      state.posts.push(sent);
+      return reply(200, { ok: true, enabled: true, id: 'h' + state.posts.length, token: sent.approvalKey ? 'tok' : '' });
+    }
+    return reply(404, { ok: false });
+  };
+  const b = bootBundle({
+    withNotification: true,
+    extend(sandbox) {
+      sandbox.location = { origin: 'dsh-app://app', protocol: 'dsh-app:' };
+      sandbox.navigator = { ...(sandbox.navigator || {}), userAgent: WINDOWS_UA };
+      sandbox.fetch = stub;
+    },
+  });
+  const host = buildHost({ withSessionStatus: true, withWorkspace: true });
+  b.mod.apply(host.ctx);
+  await sleep(40);
+  b.doc.hidden = true;
+  b.doc.visibilityState = 'hidden';
+  host.setList({
+    ids: ['s1', 's2'],
+    byId: { s1: { displayTitle: '当前会话', retainedBy: { mainView: 1 } }, s2: { displayTitle: '后台任务', retainedBy: {} } },
+    phase: 'ready',
+  });
+  host.notifyList();
+  host.setStatus(new Map([['s2', statusRow(approval('approval:remote:1', {
+    sessionId: 's2',
+    answer: () => Promise.resolve({ decision: 'allowed-once' }),
+  }))]]));
+  host.notifyStatus();
+  assert(state.posts.length === 1, 'the approval went out as one native toast, got ' + state.posts.length);
+  await sleep(40); // the post's own chat settles: the toast is on screen from here on
+  const tag = state.posts[0].tag;
+  assert(tag, 'the native toast carries its page tag, got ' + JSON.stringify(state.posts[0]));
+
+  // Answered on the phone: the host drops the pending interaction, the row
+  // itself stays (the turn goes on). Nothing on this page clicked a button, so
+  // decidePending() never ran and only the teardown pass can clean up.
+  host.setStatus(new Map([['s2', statusRow(null, { running: true })]]));
+  host.notifyStatus();
+  await sleep(60);
+
+  const removes = state.posts.filter((p) => p.remove === tag);
+  assert(removes.length === 1,
+    'the settled wait withdraws its native toast, posts=' + JSON.stringify(state.posts));
+
+  // The teardown pass runs on every snapshot; a settled wait must not keep
+  // re-posting its withdrawal.
+  host.notifyStatus();
+  await sleep(40);
+  assert(state.posts.filter((p) => p.remove === tag).length === 1,
+    'the withdrawal is posted once, posts=' + JSON.stringify(state.posts));
+
+  for (const c of [...host.cleanups]) c();
+  console.log('native toast settled elsewhere OK: the withdrawal follows the wait');
+}
+
+// ── #66: the toast icon used to be the DSH page favicon, a black whale that
+// disappears on a dark notification. The plugin bell is served by the host now.
+function notifyIcon() {
+  console.log('\n— #66: notifications carry the plugin bell, not the page favicon —');
+  const b = bootBundle({ withNotification: true });
+  const host = buildHost({ withUiSession: false });
+  host.setFace({ sessionId: 's1', running: false, pending: [], nodes: [], partial: null });
+  b.mod.apply(host.ctx);
+  b.doc.hidden = true;
+  b.doc.visibilityState = 'hidden';
+  b.win.__dshNotifyMe.test('done');
+  const note = b.lastNotification();
+  assert(note, 'the done alert raised a notification');
+  const icon = String(note.config.icon || '');
+  assert(icon.endsWith('/__dsh-notify-me/icon.png'),
+    'the toast points at the plugin icon route, got ' + icon);
+  assert(icon.indexOf('/favicon.svg') === -1, 'the DSH page favicon is gone from the icon slot');
+  console.log('notify icon OK: /__dsh-notify-me/icon.png');
+}
+
+// ── #43: the page must not hold an output device it is not playing through ──
+// Firefox keeps an output device open for every *running* AudioContext, silent
+// or not, so a context created on the first click and never released pinned the
+// sink even with Sound off. These pin the shape of the release: no context while
+// muted, asleep once the cue has rung out, and a cue fired before the page ever
+// got activation dropped instead of queued on a frozen clock.
+{
+  const bodyOf = (name) => {
+    const start = SRC.indexOf('    function ' + name + '(');
+    assert(start !== -1, 'lib/client.js still defines ' + name + '()');
+    const next = SRC.indexOf('\n    function ', start + 1);
+    return SRC.slice(start, next === -1 ? undefined : next);
+  };
+  const unlock = bodyOf('unlockAudio');
+  const gate = unlock.indexOf('if (!config.sound) return;');
+  assert(gate !== -1, 'unlockAudio returns while Sound is off');
+  assert(gate < unlock.indexOf('new AC()'), 'the Sound gate runs before the context is created');
+  assert(unlock.indexOf('suspendAfterCue(0)') !== -1, 'a gesture that plays nothing puts the context straight back to sleep');
+  const toneBody = bodyOf('tone');
+  const stop = toneBody.indexOf('osc.stop(');
+  assert(stop !== -1, 'tone() still stops the oscillator');
+  assert(toneBody.indexOf('sleepAfterCue(') > stop, 'the cue arms its wake-back after the last oscillator');
+  assert(toneBody.indexOf('wakeAudio()') < stop, 'tone() wakes a sleeping context before scheduling');
+  const custom = bodyOf('playCustomSound');
+  assert(custom.indexOf('suspendAfterCue(') > custom.indexOf('var started = el.play();'),
+    'a picked file sleeps the context right after it starts: the element does not need the context');
+  assert(SRC.indexOf('    function suspendAfterCue(') !== -1, 'suspendAfterCue() exists');
+  assert(SRC.indexOf('patch({ sound: v }); if (v) unlockAudio();') !== -1,
+    'turning Sound on wakes the context in that same gesture');
+  console.log('audio context release OK: no context while muted, asleep between cues, no pile-up before activation (#43)');
+}
+
 // ── alert sound source: built-in cue / picked file / system sound ──────────
 // The cue is the one alert surface with no coverage at all: the harness leaves
 // AudioContext undefined, so every other case silently takes the "no audio
@@ -1814,8 +2564,11 @@ function makeAudioCapture() {
     stop() {}
   }
   class FakeAudioContext {
-    constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {}; }
-    resume() { return Promise.resolve(); }
+    constructor() { this.state = 'running'; this.currentTime = 0; this.destination = {}; this.suspends = 0; }
+    resume() { this.state = 'running'; return Promise.resolve(); }
+    // The bundle parks the context between cues (#43); a real one drops the
+    // output device on suspend, so the fake has to change state the same way.
+    suspend() { this.suspends += 1; this.state = 'suspended'; return Promise.resolve(); }
     createOscillator() { const o = new FakeOsc(); tones.push(o); return o; }
     createGain() { return new FakeGain(); }
   }
@@ -1941,6 +2694,156 @@ async function soundSources() {
 
   for (const c of [...host.cleanups]) c();
   console.log('alert sound source OK: synth/system/custom dispatch, fallback, and reset all behave');
+}
+
+// ── #43: a cue fired before the page has activation must not be queued ──────
+// resume() settles asynchronously, and scheduling on a suspended context puts
+// the oscillator on a clock that is not moving: a page that never got a gesture
+// used to stack every cue and play the lot at the first click. The cue is now
+// scheduled only after the wake-up lands, and dropped when it is refused.
+async function audioSleepWake() {
+  console.log('\n— audio: dropped before activation, scheduled once awake —');
+  const tones = [];
+  const ctxs = [];
+  let refuse = false;
+  class SlowAudioContext {
+    constructor() {
+      this.state = 'suspended';
+      this.currentTime = 0;
+      this.destination = {};
+      this.resumes = 0;
+      this.suspends = 0;
+      ctxs.push(this);
+    }
+    resume() {
+      this.resumes += 1;
+      if (refuse) return Promise.reject(new Error('no sticky activation'));
+      this.state = 'running';
+      return Promise.resolve();
+    }
+    suspend() { this.suspends += 1; this.state = 'suspended'; return Promise.resolve(); }
+    createOscillator() {
+      const osc = { type: null, frequency: { value: 0 }, connect: (g) => g, start() {}, stop() {} };
+      tones.push(osc);
+      return osc;
+    }
+    createGain() {
+      return { gain: { steps: [], setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect: (d) => d };
+    }
+  }
+  const b = bootBundle({
+    withNotification: true,
+    extend(sandbox, windowStub) { windowStub.AudioContext = SlowAudioContext; },
+  });
+  const host = buildHost({ withSessionStatus: true, withWorkspace: true });
+  b.mod.apply(host.ctx);
+  const api = b.win.__dshNotifyMe;
+  const tick = () => new Promise((r) => setTimeout(r, 0));
+
+  // 1) refused wake-up: nothing gets scheduled, so nothing can pile up later.
+  refuse = true;
+  api.test('done');
+  await tick();
+  assert(tones.length === 0, 'a cue fired without activation is dropped, not queued, got ' + tones.length);
+  assert(ctxs.length === 1, 'the refused cue still created the one context first');
+  assert(ctxs[0].resumes > 0, 'it asked that context to wake up before giving up');
+
+  // 2) accepted wake-up: the pair is scheduled as soon as the context runs.
+  refuse = false;
+  api.test('done');
+  assert(tones.length === 0, 'nothing is scheduled synchronously on a suspended context, got ' + tones.length);
+  await tick();
+  assert(tones.length === 2, 'the "done" pair is scheduled once the wake-up lands, got ' + tones.length);
+
+  // 3) asleep-after-a-cue: a context that has run before is scheduled in order,
+  //    without waiting for another round trip just to be allowed to.
+  ctxs[0].state = 'suspended';
+  const before = tones.length;
+  api.test('done');
+  assert(tones.length === before + 2, 'a context already woken schedules without an extra round trip');
+
+  for (const c of [...host.cleanups]) c();
+  console.log('audio sleep/wake OK: dropped before activation, scheduled once awake');
+}
+
+// ── #67: a cold context starts its clock only after resume() lands, so parking
+// on a wall-clock tail cut the last note in half. The deadline now sits on the
+// audio clock: late wake-up or not, the device is released after the cue rang out.
+async function audioLateWake() {
+  console.log('\n— #67: the cue is parked after its last note, not after a guess —');
+  const cue = { stops: [], parked: null };
+  const WAKE_MS = 420; // a cold device: the clock starts only once this lands
+  class LateAudioContext {
+    constructor() {
+      this.state = 'suspended';
+      this.banked = 0; // audio seconds from earlier runs
+      this.since = 0;  // wall clock when the current run started
+      this.destination = {};
+    }
+    get currentTime() {
+      return this.state === 'running' ? this.banked + (Date.now() - this.since) / 1000 : this.banked;
+    }
+    resume() {
+      if (this.state === 'running') return Promise.resolve();
+      return new Promise((resolve) => setTimeout(() => {
+        if (this.state !== 'running') { this.state = 'running'; this.since = Date.now(); }
+        resolve();
+      }, WAKE_MS));
+    }
+    suspend() {
+      this.banked = this.currentTime;
+      this.state = 'suspended';
+      cue.parked = { clock: this.banked, wall: Date.now() };
+      return Promise.resolve();
+    }
+    createOscillator() {
+      const osc = {
+        type: null,
+        frequency: { value: 0 },
+        connect: (next) => next,
+        start(at) { osc.begins = at; },
+        stop(at) { osc.ends = at; cue.stops.push(at); },
+      };
+      return osc;
+    }
+    createGain() {
+      return { gain: { setValueAtTime() {}, exponentialRampToValueAtTime() {} }, connect: (next) => next };
+    }
+  }
+  const b = bootBundle({
+    withNotification: true,
+    extend(sandbox, windowStub) { windowStub.AudioContext = LateAudioContext; },
+  });
+  const host = buildHost({ withSessionStatus: true, withWorkspace: true });
+  b.mod.apply(host.ctx);
+  const api = b.win.__dshNotifyMe;
+
+  // 1) Cold start: the cue is queued once resume() lands, then parked by clock.
+  api.test('done');
+  await sleep(1400);
+  assert(cue.stops.length === 2, 'the done pair played, got ' + cue.stops.length);
+  const firstEnd = Math.max(...cue.stops);
+  assert(cue.parked && cue.parked.clock >= firstEnd - 0.01,
+    'the first cue parks after its last note, parked at ' + (cue.parked ? cue.parked.clock.toFixed(3) : 'never') +
+    ' vs end ' + firstEnd.toFixed(3));
+
+  // 2) The bug: the context has been woken before and went back to sleep, so the
+  //    next cue is queued against the frozen clock while resume() is still out.
+  cue.stops.length = 0;
+  cue.parked = null;
+  api.test('done');
+  assert(cue.stops.length === 2, 'a woken context queues without waiting, got ' + cue.stops.length);
+  const end = Math.max(...cue.stops);
+  await sleep(700); // the old wall-clock timer fired right here, mid-note
+  assert(!cue.parked, 'still playing at 700 ms: a late wake-up must not shorten the cue');
+  await sleep(900);
+  assert(cue.parked, 'the context is parked once the cue has rung out');
+  assert(cue.parked.clock >= end - 0.01,
+    'parked after the last note on the audio clock, parked at ' + cue.parked.clock.toFixed(3) +
+    ' vs end ' + end.toFixed(3));
+
+  for (const c of [...host.cleanups]) c();
+  console.log('audio late wake OK: parked on the audio clock, not on a wall-clock guess');
 }
 
 // ── issue #15: repeated toasts must not share a tag ────────────────────────
@@ -2117,6 +3020,27 @@ function toastTagLimits() {
   assert(feedback.indexOf('已发送测试提醒') === -1, 'no "sent" feedback survives a refusal');
   settings.cleanup();
 
+  // 7) no permission at all: the alert is refused, not silently dropped
+  function UngrantedNotification() {}
+  UngrantedNotification.permission = 'default';
+  UngrantedNotification.requestPermission = () => Promise.resolve('default');
+  const blocked = bootBundle({
+    withNotification: true,
+    extend(sandbox, windowStub) {
+      sandbox.Notification = UngrantedNotification;
+      windowStub.Notification = UngrantedNotification;
+    },
+  });
+  const bhost = buildHost({ withUiSession: false });
+  blocked.mod.apply(bhost.ctx);
+  const blockedSaid = blocked.win.__dshNotifyMe.test('done');
+  const blockedReject = blocked.win.__dshNotifyMe.debug().lastToastReject;
+  assert(blockedReject && blockedReject.message.indexOf('not permitted') !== -1,
+    'an alert with no permission records why it never appeared, got ' + JSON.stringify(blockedReject));
+  assert(blockedSaid.indexOf('refused=') !== -1,
+    'api.test() names the permission block instead of a bare sent, got ' + blockedSaid);
+  for (const c of [...bhost.cleanups]) c();
+
   console.log('toast tag limits OK: desktop budget=' + desktopBudget + ' test=' + testTag
     + ' long=' + longTag + ' web=' + webTag + ' refused=' + rejected.message);
 }
@@ -2196,12 +3120,17 @@ function settingsBoot(seedConfig, seedSound, opts) {
     },
   });
   const host = buildHost({ withSessionStatus: true, withWorkspace: true });
+  // The host dictionary lookup only ever knows zh and en (the DSH catalog has
+  // no zh-TW), so bind() mimics that: a language the host lacks falls back to
+  // zh. A zh-TW case therefore proves the plugin's own dictionary is what
+  // actually renders, not the host's.
+  const activeLocale = (opts && opts.locale) || 'zh';
   host.ctx.locale = {
     register(ns, d) { dict = d; return () => {}; },
     bind: () => (k) => (dict && dict.zh[k]) || k,
     subscribe: () => () => {},
-    getSnapshot: () => ({ active: 'zh' }),
-    getLocale: () => ({ active: 'zh' }),
+    getSnapshot: () => ({ active: activeLocale }),
+    getLocale: () => ({ active: activeLocale }),
   };
   host.ctx.slots = {
     inject(slot, fn) { injected.push(slot); fn(); },
@@ -2236,7 +3165,12 @@ function settingsBoot(seedConfig, seedSound, opts) {
   // The page collapses its rarely-touched half (sound sources, external
   // forwarding, runtime) behind one toggle; tests that assert on those rows
   // have to open it the way a user would.
-  if (opts && opts.advanced) pressAria((dict && dict.zh.advanced) || '高级设置');
+  if (opts && opts.advanced) {
+    // An unshipped UI tag renders English (#61), so the label lookup has to
+    // follow the same resolution instead of falling straight back to zh.
+    const d = dict && (dict[activeLocale] || dict.en || dict.zh);
+    pressAria((d && d.advanced) || '高级设置');
+  }
   return {
     text: collectText(tree).join(' | '),
     get tree() { return tree; },
@@ -2359,10 +3293,11 @@ async function externalWebhooks() {
   const flush = () => new Promise((r) => setImmediate(r));
 
   // A fetch stand-in recording every call; `behavior` answers (or throws).
-  // The page GETs its host-bridge probe route at boot; that belongs to the
-  // hostBridgeLease case, so the assertions below count everything else (Bark's
-  // delivery fallback is a GET too, and stays in).
-  const isProbe = (c) => c.opts.method === 'GET' && c.url === HOST_BRIDGE_ROUTE;
+  // The page talks to its own host-bridge route in the background — the boot
+  // probe, the heartbeat and the release beacon — and that traffic belongs to
+  // the hostBridgeLease case, so the webhook assertions below count everything
+  // else (Bark's delivery fallback is a GET off this route, and stays in).
+  const isProbe = (c) => c.url === HOST_BRIDGE_ROUTE;
   // A live probe-blind view. The cases reset the log with `.length = 0`, so the
   // view stays array-shaped: records are re-filtered from the underlying spy on
   // every read, and a reset skips everything recorded so far (the log only
@@ -2739,18 +3674,21 @@ async function externalWebhooks() {
   const multi = bootWeb((rec) => ({
     ok: true,
     status: 200,
-    text: () => Promise.resolve(rec.url.indexOf('wxpusher') !== -1 ? '{"code":1000}' : '{"code":0}'),
+    text: () => Promise.resolve(rec.url.indexOf('wxpusher') !== -1 ? '{"code":1000}'
+      : rec.url.indexOf('api.telegram.org') !== -1 ? '{"ok":true,"result":{}}'
+        : '{"code":0}'),
   }), {
     externalEnabled: true,
     externalTargets: [
       { id: 'f', type: 'feishu', url: 'https://open.feishu.cn/open-apis/bot/v2/hook/X', secret: SECRET },
       { id: 's', type: 'serverchan', url: 'https://sctapi.ftqq.com/KEY.send' },
       { id: 'w', type: 'wxpusher', token: 'AT_x', uid: 'UID_a,UID_b' },
+      { id: 't', type: 'telegram', botToken: '123456:AAHtest', chatId: '-1001234' },
       { id: 'c', type: 'custom', url: 'https://hook.example/x', secret: SECRET, template: '{{event}}: {{title}}' },
     ],
   });
   const r6 = await multi.win.__dshNotifyMe.testExternal();
-  assert(r6.sent === 4 && r6.failed === 0, 'every target type reports sent, got ' + JSON.stringify(r6));
+  assert(r6.sent === 5 && r6.failed === 0, 'every target type reports sent, got ' + JSON.stringify(r6));
 
   const feishuCall = multi.calls.find((c) => c.url.indexOf('open.feishu.cn') !== -1);
   const feishu = JSON.parse(feishuCall.body);
@@ -2784,6 +3722,91 @@ async function externalWebhooks() {
   assert(cuBody.text === 'attention: 外部通知测试', 'the custom template renders {{event}}/{{title}}, got ' + cuBody.text);
   const expectSig = 'sha256=' + crypto.createHmac('sha256', SECRET).update(cuCall.opts.body).digest('hex');
   assert(cuCall.opts.headers['X-DSH-Notify-Signature'] === expectSig, 'the custom signature covers the exact body sent');
+
+  // 9c) Telegram: the bot token is the endpoint, the message is a form, and the
+  //     verdict rides inside a 200 — `ok:false` with an error_code is a real
+  //     refusal (bad chat id, bot never started, bot removed from the group),
+  //     and the token must never appear in a status the user can read.
+  const tgCall = multi.calls.find((c) => c.url.indexOf('api.telegram.org') !== -1);
+  assert(tgCall && tgCall.url === 'https://api.telegram.org/bot123456:AAHtest/sendMessage',
+    'the telegram endpoint is built from the bot token, got ' + (tgCall && tgCall.url));
+  assert(String(tgCall.opts.headers['Content-Type']).indexOf('application/x-www-form-urlencoded') === 0,
+    'telegram takes a form, not JSON');
+  const tgForm = new URLSearchParams(tgCall.opts.body);
+  assert(tgForm.get('chat_id') === '-1001234', 'the chat id is a form field, got ' + tgCall.opts.body.slice(0, 60));
+  assert(tgForm.get('text').indexOf('外部通知测试') === 0, 'the message text is the rendered alert, got ' + tgForm.get('text').slice(0, 40));
+
+  const tg = (body, extra) => bootWeb(() => ({ ok: true, status: 200, text: () => Promise.resolve(body) }), {
+    externalEnabled: true,
+    externalRetryDelays: (extra && extra.retry) || [],
+    externalTargets: [Object.assign({ id: 't', type: 'telegram', botToken: '123456:AAHtest', chatId: '-1001234' }, (extra && extra.target) || {})],
+  });
+
+  const tgRefused = tg('{"ok":false,"error_code":400,"description":"Bad Request: chat not found"}');
+  const rTgRefused = await tgRefused.win.__dshNotifyMe.testExternal();
+  assert(rTgRefused.failed === 1 && rTgRefused.statuses[0].indexOf('Telegram API 400') !== -1,
+    'ok:false on a 200 is a failure, got ' + JSON.stringify(rTgRefused));
+  assert(rTgRefused.statuses[0].indexOf('AAHtest') === -1, 'the bot token never reaches a status line');
+  assert(tgRefused.calls.length === 1, 'a 400 is not retried, got ' + tgRefused.calls.length + ' calls');
+
+  const tgRate = tg('{"ok":false,"error_code":429,"description":"Too Many Requests"}', { retry: [0, 0] });
+  const rTgRate = await tgRate.win.__dshNotifyMe.testExternal();
+  assert(rTgRate.failed === 1 && tgRate.calls.length === 3, 'a 429 is retried on the backoff, got ' + tgRate.calls.length + ' calls');
+
+  const tgDown = tg('{"ok":false,"error_code":502,"description":"Bad Gateway"}', { retry: [0, 0] });
+  await tgDown.win.__dshNotifyMe.testExternal();
+  assert(tgDown.calls.length === 3, 'a 5xx is retried too, got ' + tgDown.calls.length + ' calls');
+
+  const tgHtml = tg('<html>blocked by a proxy</html>');
+  const rTgHtml = await tgHtml.win.__dshNotifyMe.testExternal();
+  assert(rTgHtml.unverified === 1, 'a non-JSON 200 is sent-but-unverified, got ' + JSON.stringify(rTgHtml));
+
+  const tgOdd = tg('{"ok":"yes"}');
+  const rTgOdd = await tgOdd.win.__dshNotifyMe.testExternal();
+  assert(rTgOdd.unverified === 1, 'a non-boolean ok is unverified, got ' + JSON.stringify(rTgOdd));
+
+  // A failed exchange carries the whole URL in the browser's own message; the
+  // token lives in that path, so the recorded reason must not repeat it.
+  const tgNet = bootWeb(() => { throw new TypeError('Failed to fetch https://api.telegram.org/bot123456:AAHtest/sendMessage'); }, {
+    externalEnabled: true,
+    externalTargets: [{ id: 't', type: 'telegram', botToken: '123456:AAHtest', chatId: '-1001234' }],
+  });
+  const rTgNet = await tgNet.win.__dshNotifyMe.testExternal();
+  assert(rTgNet.failed === 1 && rTgNet.statuses[0] === 'failed (network error)',
+    'a telegram network failure is named without the token, got ' + JSON.stringify(rTgNet.statuses));
+  const tgDead = tgNet.win.__dshNotifyMe.debug().external;
+  assert(tgDead.failed === 1, 'the failure is counted');
+  assert(tgDead.deadLettersLog[0].host === 'api.telegram.org' && JSON.stringify(tgDead.deadLettersLog[0]).indexOf('AAHtest') === -1,
+    'the failure log keeps the host, never the bot token, got ' + JSON.stringify(tgDead.deadLettersLog[0]));
+
+  // 9d) the chat id may be written as a number, and a half-configured target is
+  //     inert: a token that is not a token would only buy a 404 with the secret
+  //     in the URL, and a chat id the Bot API cannot parse is rejected by it.
+  const tgShapes = bootWeb(() => ({ ok: true, status: 200, text: () => Promise.resolve('{"ok":true}') }), {
+    externalEnabled: true,
+    externalTargets: [
+      { id: 'ok', type: 'telegram', botToken: '123456:AAHtest', chatId: 42 },
+      { id: 'noToken', type: 'telegram', botToken: '', chatId: '-1' },
+      { id: 'badToken', type: 'telegram', botToken: 'not a token', chatId: '-1' },
+      { id: 'noChat', type: 'telegram', botToken: '123456:AAHtest', chatId: '' },
+      { id: 'badChat', type: 'telegram', botToken: '123456:AAHtest', chatId: 'chat one' },
+    ],
+  });
+  const rTgShapes = await tgShapes.win.__dshNotifyMe.testExternal();
+  assert(tgShapes.win.__dshNotifyMe.debug().external.activeTargets === 1,
+    'only the well-formed telegram target is active, got ' + JSON.stringify(tgShapes.win.__dshNotifyMe.debug().external));
+  assert(rTgShapes.sent === 1, 'the numeric chat id is accepted and sent, got ' + JSON.stringify(rTgShapes));
+  assert(new URLSearchParams(tgShapes.calls[0].body).get('chat_id') === '42', 'a numeric chat id is stringified');
+
+  // One message is capped at 4096 characters: a template longer than that is cut
+  // and marked, because the Bot API rejects the whole message instead.
+  const tgLong = bootWeb(() => ({ ok: true, status: 200, text: () => Promise.resolve('{"ok":true}') }), {
+    externalEnabled: true,
+    externalTargets: [{ id: 't', type: 'telegram', botToken: '123456:AAHtest', chatId: '1', template: 'x'.repeat(5000) }],
+  });
+  await tgLong.win.__dshNotifyMe.testExternal();
+  const longText = new URLSearchParams(tgLong.calls[0].body).get('text');
+  assert(longText.length === 4096 && longText.slice(-1) === '…', 'a 5000-character message is capped at 4096, got ' + longText.length);
 
   // 10) targets switch off one at a time, and a half-filled WxPusher target is
   //     inert rather than posting a request the service will reject.
@@ -2894,12 +3917,14 @@ async function hostBridgeLease() {
   const lang0 = yes.api.debug().language;
   assert(hb0.alive === true, 'the beat says alive, got ' + b0[0].body);
   assert(hb0.language === lang0, 'the beat language follows effectiveLang(), got ' + hb0.language + ' vs ' + lang0);
-  // The host's fallback pushes only while this page is away, so the page's own
-  // forward switches must not ride along (a field the host does not read still
-  // reads like it applies to the host). The muted-session list is the one piece
-  // the host genuinely needs, because it speaks for silenced sessions.
-  assert(Object.keys(hb0).sort().join(',') === 'alive,language,muted',
-    'the beat body is exactly {alive, language, muted}, got ' + Object.keys(hb0).sort().join(','));
+  // The host's fallback pushes only while this page is away, but it pushes to
+  // the same endpoints these switches govern: 「转发外部通知」 off has to silence
+  // it too, or closing the tab would deliver the alert the user just switched
+  // off. The muted-session list rides along for the same reason.
+  assert(Object.keys(hb0).sort().join(',') === 'alive,external,language,muted',
+    'the beat body is exactly {alive, external, language, muted}, got ' + Object.keys(hb0).sort().join(','));
+  assert(JSON.stringify(hb0.external) === JSON.stringify({ enabled: false, attention: true, done: true }),
+    'the beat reports the default forward switches (master off, both kinds on), got ' + JSON.stringify(hb0.external));
   assert(Array.isArray(hb0.muted) && hb0.muted.length === 0,
     'nothing is muted by default, got ' + JSON.stringify(hb0.muted));
   const d0 = yes.api.debug();
@@ -2918,15 +3943,25 @@ async function hostBridgeLease() {
   yes.clock.advance(1);
   await flush();
   assert(aliveBeats(yes.calls).length === 2, 'a 60 s lease beats every 20 s, got ' + aliveBeats(yes.calls).length);
-  yes.api.setConfig({ language: 'en', externalEnabled: true, externalAttention: false });
+  yes.api.setConfig({ externalEnabled: true, externalAttention: false });
+  await flush();
+  // A forward switch reaches the host at once instead of waiting for the
+  // interval: it decides whether the host may send at all, and the user can
+  // close the tab the second after flipping it.
+  assert(aliveBeats(yes.calls).length === 3,
+    'flipping a forward switch beats at once, got ' + aliveBeats(yes.calls).length);
+  const hbFlip = JSON.parse(aliveBeats(yes.calls)[aliveBeats(yes.calls).length - 1].body);
+  assert(JSON.stringify(hbFlip.external) === JSON.stringify({ enabled: true, attention: false, done: true }),
+    'the beat carries the flipped switches, got ' + JSON.stringify(hbFlip.external));
+  yes.api.setConfig({ language: 'en' });
   yes.clock.advance(20000);
   await flush();
   const hb1 = JSON.parse(aliveBeats(yes.calls)[aliveBeats(yes.calls).length - 1].body);
-  assert(aliveBeats(yes.calls).length === 3, 'the beat keeps its pace after the first, got ' + aliveBeats(yes.calls).length);
+  assert(aliveBeats(yes.calls).length === 4, 'the beat keeps its pace after the first, got ' + aliveBeats(yes.calls).length);
   assert(hb1.language === 'en', 'a pinned language reaches the host on the next beat, got ' + hb1.language);
   // Flipping every external-forward setting must not add or remove a field.
-  assert(Object.keys(hb1).sort().join(',') === 'alive,language,muted',
-    'the beat body stays {alive, language, muted} after the forward toggles change, got ' + Object.keys(hb1).sort().join(','));
+  assert(Object.keys(hb1).sort().join(',') === 'alive,external,language,muted',
+    'the beat body stays {alive, external, language, muted} after the forward toggles change, got ' + Object.keys(hb1).sort().join(','));
 
   // 2b) muting a session reaches the host on the next beat without waiting for
   //     the interval: the host filters its alerts on the last list it heard, so a
@@ -2934,7 +3969,7 @@ async function hostBridgeLease() {
   yes.api.setConfig({ mutedSessions: ['sess-muted-1', '  sess-muted-2  ', 'sess-muted-1', 42, ''] });
   await flush();
   const hbMute = JSON.parse(aliveBeats(yes.calls)[aliveBeats(yes.calls).length - 1].body);
-  assert(aliveBeats(yes.calls).length === 4,
+  assert(aliveBeats(yes.calls).length === 5,
     'a mute change beats at once instead of waiting for the interval, got ' + aliveBeats(yes.calls).length);
   assert(JSON.stringify(hbMute.muted) === JSON.stringify(['sess-muted-1', 'sess-muted-2']),
     'the beat carries the pruned mute list, got ' + JSON.stringify(hbMute.muted));
@@ -3083,8 +4118,14 @@ async function hostBridgeLease() {
   assert(releases[0].opts.headers['x-dsh-notify-me-page'] === 'bridge', 'the release carries the intent header too');
   const rel = JSON.parse(releases[0].body);
   assert(rel.language === bye.api.debug().language, 'the release carries the page language, got ' + JSON.stringify(rel));
-  assert(Object.keys(rel).sort().join(',') === 'alive,language',
-    'the release body is exactly {alive, language}, got ' + Object.keys(rel).sort().join(','));
+  // The release is what lets the host push, so it has to carry the switches
+  // that decide whether the host may push at all — otherwise the fallback would
+  // use the answer from up to a beat ago, and "switch off, close the tab" would
+  // still deliver one last alert.
+  assert(Object.keys(rel).sort().join(',') === 'alive,external,language',
+    'the release body is exactly {alive, external, language}, got ' + Object.keys(rel).sort().join(','));
+  assert(typeof rel.external === 'object' && rel.external !== null && typeof rel.external.enabled === 'boolean',
+    'the release reports the forward switches, got ' + JSON.stringify(rel.external));
   assert(typeof bye.api.debug().hostBridge.lastBeaconAt === 'string', 'debug() timestamps the release');
   // A visibilitychange into "hidden" is not an unload: only pagehide releases.
   bye.b.doc.hidden = true;
@@ -3372,12 +4413,14 @@ async function settingsExternalRows() {
 
   // 7) the newer target types surface the fields their service needs, and only
   //    those fields: a feishu bot has a signing secret + template, WxPusher
-  //    needs an appToken + receiver UID instead of a webhook URL.
+  //    needs an appToken + receiver UID instead of a webhook URL, Telegram a
+  //    masked bot token plus the chat id.
   const typed = settingsBoot({
     externalEnabled: true,
     externalTargets: [
       { id: 'f', type: 'feishu', url: 'https://open.feishu.cn/open-apis/bot/v2/hook/X' },
-      { id: 'w', type: 'wxpusher', token: 'AT_x', uid: 'UID_a' }
+      { id: 'w', type: 'wxpusher', token: 'AT_x', uid: 'UID_a' },
+      { id: 't', type: 'telegram', botToken: '123456:AAHtest', chatId: '-1001234' }
     ]
   }, null, { advanced: true });
   assert(typed.find((n) => n.props && n.props['aria-label'] === '签名密钥'), 'feishu exposes the signing-secret field');
@@ -3386,8 +4429,12 @@ async function settingsExternalRows() {
   assert(typed.find((n) => n.props && n.props['aria-label'] === '接收者 UID'), 'wxpusher exposes the receiver UID');
   assert(typed.findAll((n) => n.props && n.props['aria-label'] === '推送地址').length === 1,
     'only the webhook target has a URL field (WxPusher endpoint is fixed)');
+  const tgToken = typed.find((n) => n.props && n.props['aria-label'] === '机器人令牌');
+  assert(tgToken && tgToken.props.type === 'password', 'telegram masks the bot token, got ' + JSON.stringify(tgToken && tgToken.props));
+  const tgChat = typed.find((n) => n.props && n.props['aria-label'] === '聊天 ID');
+  assert(tgChat && tgChat.props.value === '-1001234', 'telegram exposes the chat id');
   const toggles = typed.findAll((n) => n.props && n.props['aria-label'] === '启用或停用这个目标');
-  assert(toggles.length === 2 && toggles[0].props['aria-checked'] === 'true', 'each target gets its own switch, got ' + toggles.length);
+  assert(toggles.length === 3 && toggles[0].props['aria-checked'] === 'true', 'each target gets its own switch, got ' + toggles.length);
   toggles[0].props.onClick();
   typed.renderNow();
   assert(typed.configNow().externalTargets[0].enabled === false, 'the per-target switch persists');
@@ -3804,6 +4851,38 @@ async function withdrawnOnReturn() {
     assert(present.closed === true, 'and the one still up from before the trip, got closed=' + present.closed);
   }
 
+  // 6) keepOnReturn: the explicit opt-in for a reminder that waits on screen
+  //    until the user dismisses it. None of the three return routes withdraws
+  //    anything while it is on.
+  {
+    const b = bootBundle({ withNotification: true });
+    const host = buildHost({ withUiSession: false });
+    host.setFace({ sessionId: 's1', running: false, pending: [], nodes: [], partial: null });
+    b.mod.apply(host.ctx);
+    b.win.__dshNotifyMe.setConfig({
+      sound: false, language: 'zh', enabled: true, idleMinutes: 0,
+      autoDismiss: 'never', keepOnReturn: true,
+    });
+    b.doc.hidden = true;
+    b.doc.visibilityState = 'hidden';
+    b.win.__dshNotifyMe.test('done');
+    const kept = b.lastNotification();
+    assert(kept && kept.closed === false, 'the toast is up while away');
+    b.doc.hidden = false;
+    b.doc.visibilityState = 'visible';
+    b.fireVisibility();
+    assert(kept.closed === false, 'keepOnReturn: the visibility route withdraws nothing');
+    b.setWindowFocus(false);
+    b.win.__dshNotifyMe.test('done');
+    const focusedAway = b.lastNotification();
+    assert(focusedAway && focusedAway.closed === false, 'a second toast is up in the unfocused window');
+    b.setWindowFocus(true);
+    assert(focusedAway.closed === false, 'keepOnReturn: the focus route withdraws nothing');
+    const dbg = b.win.__dshNotifyMe.debug();
+    assert(dbg.toastsLive === 2, 'both handles are still live, got ' + dbg.toastsLive);
+    assert(dbg.toastsWithdrawn === 0, 'keepOnReturn counts no withdrawal, got ' + dbg.toastsWithdrawn);
+  }
+
   console.log('return-withdraw OK: focus, visibility and post-idle input all clear the leftovers, request intact');
 }
 
@@ -3927,8 +5006,10 @@ function storageFailureFeedback() {
   const api = s.apiNow();
   api.setConfig({ language: 'en' });
   assert(api.debug().configStored === false, 'debug() reports the failed write');
+  // The settings page speaks the same language as the notifications: pinning
+  // English flips the page with it, so the warning is read in English too.
   const text = s.renderNow();
-  assert(text.indexOf('设置没能保存') !== -1, 'the page says the setting did not stick, got ' + text.slice(0, 200));
+  assert(text.indexOf('Settings were not saved') !== -1, 'the page says the setting did not stick, got ' + text.slice(0, 200));
   // The live copy still works for this page, and the next patch builds on it
   // instead of on the stale storage copy.
   api.setConfig({ sound: false });
@@ -3938,6 +5019,8 @@ function storageFailureFeedback() {
   // defaults are back while storage still holds the old profile.
   api.resetConfig();
   assert(api.debug().configStored === false, 'a refused reset reports the failed write');
+  // Reverting to the defaults also reverts the page language to auto, so the
+  // same warning comes back in the interface's own language.
   assert(s.renderNow().indexOf('设置没能保存') !== -1, 'the warning survives a refused reset');
   s.cleanup();
 }
@@ -4100,26 +5183,36 @@ async function mutedSessionsHonoured() {
   console.log('per-session mute OK: silences its own row, spares the rest, survives a reload, drops junk');
 }
 
-// The row UI: a bell in the row's hover actions and a mark before the title,
-// both reading the same list, plus the settings card that can clear it.
+// The row UI: a bell in the row's hover actions, a mark before the title, and
+// the same switch in the Session context menu — all reading the same list, plus
+// the settings card that can clear it and turn the hover bell off.
 function mutedSessionsUi() {
-  console.log('\n— per-session mute: sidebar row + settings card —');
+  console.log('\n— per-session mute: sidebar row + session menu + settings card —');
   const sb = settingsBoot({ mutedSessions: [] });
   const zh = sb.dictNow().zh;
   const en = sb.dictNow().en;
-  for (const key of ['secMute', 'muteHint', 'muteNone', 'muteMuted', 'muteClear', 'muteSession', 'unmuteSession', 'muteMark']) {
+  for (const key of ['secMute', 'muteHint', 'muteRow', 'muteRowHint', 'muteNone', 'muteMuted', 'muteClear', 'muteSession', 'unmuteSession', 'muteMark']) {
     assert(zh[key] && en[key], 'both languages define ' + key);
   }
-  // Both slots are injected — each on its own, so a host with only one still works.
+  // All three slots are injected — each on its own, so a host with only some of
+  // them still gets what it declares.
   assert(sb.injectedNow().indexOf('sidebar.workspaces.session.row.action') !== -1,
     'the row hover-action slot is injected');
   assert(sb.injectedNow().indexOf('sidebar.session.row.leading') !== -1,
     'the row leading slot is injected');
+  assert(sb.injectedNow().indexOf('sidebar.workspaces.session.menu.item') !== -1,
+    'the Session menu row slot is injected');
   const btnReg = sb.registeredNow().find((r) => r.spec && r.spec.id === 'dsh-notify-me-mute');
   const markReg = sb.registeredNow().find((r) => r.spec && r.spec.id === 'dsh-notify-me-mute-mark');
-  assert(btnReg && markReg, 'both row entries registered');
+  const menuReg = sb.registeredNow().find((r) => r.spec && r.spec.id === 'dsh-notify-me-mute-menu');
+  assert(btnReg && markReg && menuReg, 'all three row entries registered');
   assert(btnReg.spec.name === 'sidebar.workspaces.session.row.action', 'the bell registers into the action slot');
   assert(markReg.spec.name === 'sidebar.session.row.leading', 'the mark registers into the leading slot');
+  assert(menuReg.spec.name === 'sidebar.workspaces.session.menu.item', 'the menu entry registers into the legacy menu slot');
+  // The hover bell defaults to on, and the card carries the switch (issue #26).
+  const muteSwitch = sb.find((n) => n.props && n.props.role === 'switch' && n.props['aria-label'] === zh.muteRow);
+  assert(muteSwitch, 'the hover-bell switch renders in the mute card');
+  assert(muteSwitch.props['aria-checked'] === 'true', 'the hover-bell switch defaults to on');
 
   const renderSlot = (reg, sessionId) => {
     sb.beforeRender();
@@ -4148,6 +5241,58 @@ function mutedSessionsUi() {
   assert(mark && mark.props['aria-label'] === zh.muteMark, 'a muted row carries the mark');
   assert(renderSlot(markReg, 's-other') === null, 'the mark belongs to its own row only');
 
+  // The Session context menu offers the same switch. The fixture has no
+  // primitives module, so this exercises the fallback row; a real host renders
+  // the shipped MenuItemButton. Acting has to close the shared menu through the
+  // host's useMenuOpenState hook.
+  const renderMenu = (sessionId, hook) => {
+    sb.beforeRender();
+    const el = menuReg.comp({ sessionId, displayTitle: 'Demo', useMenuOpenState: hook });
+    return el.type(el.props);
+  };
+  const menu = renderMenu('s-menu');
+  assert(menu.type === 'button', 'the fallback menu row is a plain button');
+  assert(menu.props.role === 'menuitem', 'the fallback menu row announces itself as a menu item');
+  assert(collectText(menu).join(' ').indexOf(zh.muteSession) !== -1, 'an unmuted menu row offers 静音');
+  let dismissed = null;
+  const menuToMute = renderMenu('s-menu', () => [true, (open) => { dismissed = open; }]);
+  menuToMute.props.onClick({ preventDefault() {} });
+  assert(dismissed === false, 'acting on the menu row dismisses the menu');
+  assert(JSON.stringify(sb.configNow().mutedSessions) === '["s-silent","s-menu"]',
+    'the menu row mutes its session, got ' + JSON.stringify(sb.configNow().mutedSessions));
+  const menuToUnmute = renderMenu('s-menu');
+  assert(collectText(menuToUnmute).join(' ').indexOf(zh.unmuteSession) !== -1, 'a muted menu row offers 取消静音');
+  menuToUnmute.props.onClick({});
+  assert(JSON.stringify(sb.configNow().mutedSessions) === '["s-silent"]',
+    'the menu row unmutes again, got ' + JSON.stringify(sb.configNow().mutedSessions));
+
+  // Issue #26's opt-out: with the hover bell off, an unmuted row shows nothing
+  // there; a muted row keeps the bell as its state (and as one-click unmute);
+  // the mark before the title is unaffected.
+  const quiet = settingsBoot({ muteRowButton: false, mutedSessions: ['s-muted'] });
+  const quietZh = quiet.dictNow().zh;
+  const quietBell = quiet.registeredNow().find((r) => r.spec && r.spec.id === 'dsh-notify-me-mute');
+  const quietMark = quiet.registeredNow().find((r) => r.spec && r.spec.id === 'dsh-notify-me-mute-mark');
+  assert(quiet.text.indexOf(quietZh.muteRow) !== -1, 'the hover-bell switch renders when the bell is off too');
+  const quietRender = (reg, sessionId) => {
+    quiet.beforeRender();
+    const el = reg.comp({ sessionId });
+    return el.type(el.props);
+  };
+  assert(quietRender(quietBell, 's-plain') === null, 'with the switch off an unmuted row shows no hover bell');
+  const keptBell = quietRender(quietBell, 's-muted');
+  assert(keptBell && keptBell.props['aria-pressed'] === 'true', 'a muted row keeps the bell as its state');
+  assert(quietRender(quietMark, 's-muted') !== null, 'the crossed bell before the title stays when the hover bell is off');
+  const offSwitch = quiet.find((n) => n.props && n.props.role === 'switch' && n.props['aria-label'] === quietZh.muteRow);
+  assert(offSwitch && offSwitch.props['aria-checked'] === 'false', 'the switch reads off from the stored config');
+  offSwitch.props.onClick();
+  assert(quiet.configNow().muteRowButton === true, 'pressing the switch turns the hover bell back on');
+  // A hand-edited value of another type falls back to the default, not to off.
+  const coerced = settingsBoot({ muteRowButton: 'off', mutedSessions: [] });
+  assert(coerced.configNow().muteRowButton === true, 'a non-boolean hover-bell value falls back to the default');
+  coerced.cleanup();
+  quiet.cleanup();
+
   // The settings card counts it and can clear the whole list. This uses its own
   // page instance: the fixture shares one hook table between every component it
   // renders, so mixing a slot render into the page's render pass would hand the
@@ -4162,7 +5307,563 @@ function mutedSessionsUi() {
   assert(page.renderNow().indexOf(zh.muteNone) !== -1, 'the empty state comes back after clearing');
   page.cleanup();
   sb.cleanup();
-  console.log('mute UI OK: bell toggles one row, mark follows it, card clears the list');
+  console.log('mute UI OK: bell toggles one row, mark follows it, menu row toggles too, switch hides only the idle bell, card clears the list');
+}
+
+// ── issue #51: Android Chrome refuses the Notification constructor ─────────
+// `new Notification(...)` throws "Illegal constructor. Use ServiceWorker
+// Registration.showNotification() instead." on Android, and only the approval
+// path ever touched the worker, so every plain reminder was rejected there.
+// Plain toasts now fall back to that worker on their own.
+const ANDROID_UA = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36';
+const DESKTOP_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const ILLEGAL_CTOR = "Failed to construct 'Notification': Illegal constructor. Use ServiceWorkerRegistration.showNotification() instead.";
+
+// A worker whose registration is only activated after register() resolves, so
+// the page really has to wait for the worker instead of trusting .active.
+function plainWorkerStub(posted, { refuse } = {}) {
+  const registered = [];
+  const worker = { state: 'installing', listeners: [], addEventListener(type, fn) { this.listeners.push(fn); } };
+  const reg = {
+    active: null,
+    installing: worker,
+    waiting: null,
+    showNotification(title, opts) {
+      if (refuse) return Promise.reject(new Error(refuse));
+      posted.push({ title, opts });
+      return Promise.resolve();
+    },
+    getNotifications() { return Promise.resolve([]); },
+  };
+  const serviceWorker = {
+    register(url) {
+      registered.push(url);
+      setTimeout(() => {
+        worker.state = 'activated';
+        reg.active = worker;
+        for (const fn of worker.listeners) fn();
+      }, 0);
+      return Promise.resolve(reg);
+    },
+    addEventListener() {},
+  };
+  return { serviceWorker, registered };
+}
+
+async function androidWorkerFallback() {
+  console.log('\n— Android: plain reminders go through the worker (issue #51) —');
+  function boot({ ua, refuse, withWorker = true }) {
+    const posted = [];
+    const stub = withWorker ? plainWorkerStub(posted, { refuse }) : null;
+    let ctorCalls = 0;
+    class RefusingCtor {
+      constructor() { ctorCalls += 1; throw new TypeError(ILLEGAL_CTOR); }
+    }
+    RefusingCtor.permission = 'granted';
+    RefusingCtor.requestPermission = () => Promise.resolve('granted');
+    const b = bootBundle({
+      extend(sandbox, windowStub) {
+        sandbox.Notification = RefusingCtor;
+        windowStub.Notification = RefusingCtor;
+        sandbox.navigator = { userAgent: ua, serviceWorker: stub ? stub.serviceWorker : undefined };
+        windowStub.__DSH_BOOT__ = { entries: [{ id: 'dsh-notify-me', url: '/plugins/dsh-notify-me/client.js' }] };
+      },
+    });
+    const host = buildHost({ withSessionStatus: true });
+    b.mod.apply(host.ctx);
+    b.win.__dshNotifyMe.onEvent = () => {};
+    return { b, host, posted, stub, ctorCalls: () => ctorCalls };
+  }
+
+  // 1) Android: the constructor is never asked, the worker carries the toast.
+  const android = boot({ ua: ANDROID_UA });
+  await sleep(20);
+  assert(android.stub.registered.length === 1,
+    'boot registers the worker on a platform without a constructor, got ' + android.stub.registered.length);
+  assert(android.stub.registered[0] === '/plugins/dsh-notify-me/client.js',
+    'the page registers its own bundle, got ' + android.stub.registered[0]);
+  android.b.win.__dshNotifyMe.test('done');
+  await sleep(20);
+  assert(android.posted.length === 1, 'the plain toast reached the worker, got ' + android.posted.length);
+  assert(android.ctorCalls() === 0, 'the constructor is never called on Android, got ' + android.ctorCalls());
+  const opts = android.posted[0].opts || {};
+  assert(typeof opts.tag === 'string' && opts.tag.indexOf('dsh-notify-me-done-') === 0,
+    'the worker toast keeps the plain-toast tag, got ' + opts.tag);
+  assert(opts.renotify === true && opts.silent === true, 'the worker toast keeps the plain-toast options');
+  assert(opts.data && opts.data.kind === 'done' && 'sessionId' in opts.data,
+    'the worker toast carries the click data, got ' + JSON.stringify(opts.data));
+  assert(opts.actions === undefined, 'a plain toast carries no approval buttons');
+  android.b.win.__dshNotifyMe.test('done');
+  await sleep(20);
+  assert(android.posted.length === 2, 'a second plain toast also reaches the worker, got ' + android.posted.length);
+  assert(android.stub.registered.length === 1, 'the worker is registered once, not once per toast');
+
+  // 2) A desktop page whose constructor refuses anyway: one retry through the
+  //    worker, and the refusal is remembered so later toasts skip the ctor.
+  const desktop = boot({ ua: DESKTOP_UA });
+  await sleep(20);
+  assert(desktop.stub.registered.length === 1,
+    'only the approval bridge registers up front, got ' + desktop.stub.registered.length);
+  const api = desktop.b.win.__dshNotifyMe;
+  api.test('done');
+  await sleep(20);
+  assert(desktop.ctorCalls() === 1, 'the constructor is tried first, got ' + desktop.ctorCalls());
+  assert(desktop.posted.length === 1, 'the refused toast is retried through the worker, got ' + desktop.posted.length);
+  api.test('done');
+  await sleep(20);
+  assert(desktop.ctorCalls() === 1, 'the refusal is remembered, got ' + desktop.ctorCalls() + ' constructor calls');
+  assert(desktop.posted.length === 2, 'later toasts go straight to the worker, got ' + desktop.posted.length);
+
+  // 3) No worker to fall back to: the refusal is recorded, not swallowed.
+  const dead = boot({ ua: ANDROID_UA, refuse: 'no service worker' });
+  await sleep(20);
+  dead.b.win.__dshNotifyMe.test('done');
+  await sleep(20);
+  const reject = dead.b.win.__dshNotifyMe.debug().lastToastReject;
+  assert(reject && /no service worker/.test(reject.message),
+    'a worker that cannot show the toast is recorded, got ' + JSON.stringify(reject));
+  console.log('android fallback OK: worker registered at boot, plain toasts posted there, ctor refusal remembered, dead worker recorded');
+}
+
+// Traditional Chinese and Russian are languages, not script substitutions: the
+// page picks the id from the UI language tag, keeps it pinned in
+// config.language, and draws its settings copy from its own dictionary. The
+// host's locale catalog has no zh-TW (and no ru in the builds the plugin
+// supports), so that copy can only come from UI_DICTS — the settings cases
+// below run with a host bind() that knows only zh, which is exactly the real
+// host's shape.
+function languageModes() {
+  console.log('\n— Language tables: zh-TW and ru —');
+
+  function coreBoot({ active, langAttr, seed } = {}) {
+    const b = bootBundle({
+      withNotification: true,
+      extend(sandbox) {
+        if (seed) sandbox.localStorage.setItem('dshNotifyMe.config', JSON.stringify(seed));
+      },
+    });
+    const host = buildHost({ withSessionStatus: true, withWorkspace: true });
+    if (active) {
+      host.ctx.locale = {
+        register: () => () => {},
+        bind: () => (k) => k,
+        subscribe: () => () => {},
+        getSnapshot: () => ({ active }),
+        getLocale: () => ({ active }),
+      };
+    }
+    if (langAttr) b.doc.documentElement = { lang: langAttr };
+    b.mod.apply(host.ctx);
+    return b;
+  }
+  const apiOf = (b) => b.win.__dshNotifyMe;
+  const lastTitle = (b) => (b.lastNotification() ? b.lastNotification().title : null);
+
+  // 1) A zh-TW UI speaks Traditional in its notifications.
+  const tw = coreBoot({ active: 'zh-TW' });
+  assert(apiOf(tw).debug().language === 'zh-TW',
+    'the auto language follows a zh-TW UI (got ' + apiOf(tw).debug().language + ')');
+  apiOf(tw).test('done');
+  assert(lastTitle(tw) === 'DSH · 回覆完成', 'the done toast is Traditional (got ' + lastTitle(tw) + ')');
+  apiOf(tw).test('attention');
+  assert(lastTitle(tw) === 'DSH · 提問', 'the attention toast is Traditional (got ' + lastTitle(tw) + ')');
+
+  // 2) Every Traditional Chinese tag the app can carry picks the same table.
+  for (const tag of ['zh-HK', 'zh-MO', 'zh-Hant']) {
+    const b = coreBoot({ active: tag });
+    assert(apiOf(b).debug().language === 'zh-TW',
+      tag + ' resolves to zh-TW (got ' + apiOf(b).debug().language + ')');
+  }
+
+  // 3) The document language is the fallback when the locale service is absent,
+  //    and Simplified tags keep the Simplified table.
+  const fromDoc = coreBoot({ langAttr: 'zh-TW' });
+  assert(apiOf(fromDoc).debug().language === 'zh-TW',
+    'documentElement.lang decides when no locale service exists (got ' + apiOf(fromDoc).debug().language + ')');
+  const simplified = coreBoot({ langAttr: 'zh-CN' });
+  apiOf(simplified).test('done');
+  assert(lastTitle(simplified) === 'DSH · 回复完成', 'zh-CN stays Simplified (got ' + lastTitle(simplified) + ')');
+
+  // 4) A pinned language wins over the UI's own, and absent information keeps
+  //    the zh default.
+  const pinned = coreBoot({ active: 'en', seed: { language: 'zh-TW' } });
+  apiOf(pinned).test('done');
+  assert(apiOf(pinned).debug().language === 'zh-TW',
+    'an explicit zh-TW config is not overruled by an English UI');
+  assert(lastTitle(pinned) === 'DSH · 回覆完成',
+    'a pinned zh-TW still draws Traditional copy (got ' + lastTitle(pinned) + ')');
+  const plain = coreBoot();
+  assert(apiOf(plain).debug().language === 'zh', 'with no locale information the default stays zh');
+  // #61: a UI tag the plugin ships no table for reads English, not Chinese.
+  const unknownTag = coreBoot({ active: 'ja' });
+  assert(apiOf(unknownTag).debug().language === 'en',
+    'an unknown UI tag reads English (got ' + apiOf(unknownTag).debug().language + ')');
+  apiOf(unknownTag).test('done');
+  assert(lastTitle(unknownTag) === 'DSH · Reply finished',
+    'the unknown-tag toast is English (got ' + lastTitle(unknownTag) + ')');
+  // The document language gets the same rule, and a missing tag is still "no
+  // signal": that keeps the legacy zh default rather than flipping to English.
+  const unknownDoc = coreBoot({ langAttr: 'de' });
+  assert(apiOf(unknownDoc).debug().language === 'en',
+    'an unknown documentElement.lang reads English (got ' + apiOf(unknownDoc).debug().language + ')');
+  const noDocTag = coreBoot({ langAttr: '' });
+  assert(apiOf(noDocTag).debug().language === 'zh',
+    'a page with no language tag keeps the zh default (got ' + apiOf(noDocTag).debug().language + ')');
+  // A pinned language still beats the detected one.
+  const pinnedOverUnknown = coreBoot({ active: 'ja', seed: { language: 'zh-TW' } });
+  apiOf(pinnedOverUnknown).test('done');
+  assert(lastTitle(pinnedOverUnknown) === 'DSH · 回覆完成',
+    'a pinned language beats an unknown UI tag (got ' + lastTitle(pinnedOverUnknown) + ')');
+  const unknownPage = settingsBoot(null, null, { locale: 'ja', advanced: true });
+  assert(unknownPage.text.includes('Restore defaults'),
+    'an unknown UI language renders the English settings page (got ' + unknownPage.text.slice(0, 160) + ')');
+  unknownPage.cleanup();
+
+  // 5) The settings page renders its own zh-TW copy, keyset-identical to zh.
+  //    The runtime / language / reset rows live behind the advanced toggle, so
+  //    this page opens it the way a user would first.
+  const page = settingsBoot(null, null, { locale: 'zh-TW', advanced: true });
+  const dict = page.dictNow();
+  assert(dict && dict.zh && dict['zh-TW'] && dict.en && dict.ru,
+    'the page registers zh, zh-TW, en and ru (got ' + JSON.stringify(dict ? Object.keys(dict) : null) + ')');
+  const zhKeys = Object.keys(dict.zh).sort();
+  for (const id of ['zh-TW', 'en', 'ru']) {
+    const keys = Object.keys(dict[id]).sort();
+    assert(JSON.stringify(keys) === JSON.stringify(zhKeys),
+      'UI_' + id + ' defines exactly the zh key set (' + keys.length + ' vs ' + zhKeys.length + ')');
+    for (const k of zhKeys) {
+      assert(typeof dict[id][k] === 'string' && dict[id][k].length > 0,
+        'UI_' + id + '.' + k + ' is a non-empty string');
+    }
+  }
+  assert(dict['zh-TW'].reset !== dict.zh.reset,
+    'the zh-TW table is translated, not copied from zh (got ' + dict['zh-TW'].reset + ')');
+  assert(page.text.includes('恢復預設設定'),
+    'the page renders Traditional copy (got ' + page.text.slice(0, 160) + ')');
+  assert(!page.text.includes('恢复默认设置'), 'the page does not mix Simplified copy in');
+  // The picker offers the fourth language, labelled in its own script.
+  const sel = page.find((n) => n.type === 'select' && n.props['aria-label'] === dict['zh-TW'].language);
+  assert(sel, 'the language picker rendered');
+  const options = [];
+  page.walk(sel, (n) => { if (n.type === 'option') options.push(n); });
+  const values = options.map((o) => o.props.value);
+  assert(JSON.stringify(values) === JSON.stringify(['auto', 'zh', 'zh-TW', 'en', 'ru']),
+    'the picker lists auto / zh / zh-TW / en / ru (got ' + JSON.stringify(values) + ')');
+  const twOption = options.find((o) => o.props.value === 'zh-TW');
+  assert(twOption && collectText(twOption).join('') === '繁體中文',
+    'the zh-TW option is labelled 繁體中文 (got ' + (twOption && collectText(twOption).join('')) + ')');
+  const ruOption = options.find((o) => o.props.value === 'ru');
+  assert(ruOption && collectText(ruOption).join('') === 'Русский',
+    'the ru option is labelled Русский (got ' + (ruOption && collectText(ruOption).join('')) + ')');
+  // The language readout names the resolved language in its own script.
+  assert(page.text.includes('繁體中文'), 'the resolved-language note names 繁體中文');
+  page.cleanup();
+
+  // 6) Picking a language re-renders the page in place: the handler swaps the
+  //    module config, the component state follows, and every label is read
+  //    through pageText() at render time. Without this the picker would only
+  //    take effect after a reload.
+  const live = settingsBoot({ language: 'zh' }, null, { locale: 'zh', advanced: true });
+  const liveDict = live.dictNow();
+  const liveSel = live.find((n) => n.type === 'select' && n.props['aria-label'] === liveDict.zh.language);
+  assert(liveSel && liveSel.props.value === 'zh', 'the picker starts on the pinned zh');
+  assert(live.text.includes('恢复默认设置'), 'the pinned zh page starts Simplified');
+  liveSel.props.onChange({ currentTarget: { value: 'zh-TW' } });
+  const twText = live.renderNow();
+  assert(twText.includes('恢復預設設定'),
+    'choosing 繁體中文 re-renders the page in Traditional (got ' + twText.slice(0, 160) + ')');
+  assert(!twText.includes('恢复默认设置'), 'no Simplified copy survives the switch');
+  const afterSel = live.find((n) => n.type === 'select' && n.props['aria-label'] === liveDict['zh-TW'].language);
+  assert(afterSel && afterSel.props.value === 'zh-TW', 'the picker shows the value just chosen');
+  assert(live.configNow().language === 'zh-TW', 'the choice is persisted in the config');
+  assert(live.debugNow().language === 'zh-TW', 'the toast language follows the picker');
+  afterSel.props.onChange({ currentTarget: { value: 'auto' } });
+  const backText = live.renderNow();
+  assert(backText.includes('恢复默认设置'), 'auto follows the host UI back to Simplified');
+  assert(live.configNow().language === 'auto', 'auto is persisted as auto, not as the resolved language');
+  live.cleanup();
+
+  // 7) Russian rides the same rails: the UI tag picks it, a pinned value wins,
+  //    and both the toasts and the settings page read UI_ru alone — the host's
+  //    bind() still knows only zh here.
+  const ru = coreBoot({ active: 'ru' });
+  assert(apiOf(ru).debug().language === 'ru',
+    'the auto language follows a ru UI (got ' + apiOf(ru).debug().language + ')');
+  apiOf(ru).test('done');
+  assert(lastTitle(ru) === 'DSH · Ответ готов', 'the done toast is Russian (got ' + lastTitle(ru) + ')');
+  apiOf(ru).test('attention');
+  assert(lastTitle(ru) === 'DSH · Вопрос', 'the attention toast is Russian (got ' + lastTitle(ru) + ')');
+  const ruPinned = coreBoot({ active: 'en', seed: { language: 'ru' } });
+  apiOf(ruPinned).test('done');
+  assert(lastTitle(ruPinned) === 'DSH · Ответ готов',
+    'a pinned ru wins over an English UI (got ' + lastTitle(ruPinned) + ')');
+
+  const ruPage = settingsBoot(null, null, { locale: 'ru', advanced: true });
+  const ruDict = ruPage.dictNow();
+  assert(ruDict && ruDict.ru, 'the page registers a ru dictionary');
+  assert(ruDict.ru.reset !== ruDict.zh.reset && ruDict.ru.reset !== ruDict.en.reset,
+    'the ru table is translated, not copied from zh or en (got ' + ruDict.ru.reset + ')');
+  assert(ruPage.text.includes('Вернуть по умолчанию'),
+    'the page renders Russian copy (got ' + ruPage.text.slice(0, 160) + ')');
+  assert(!ruPage.text.includes('恢复默认设置'), 'the ru page does not mix Simplified copy in');
+  ruPage.cleanup();
+
+  console.log('language modes OK: zh-TW / zh-HK / zh-MO / zh-Hant, doc-lang fallback, unshipped tags read English (#61), pinned wins, settings dictionary and picker, live switch, ru auto/pinned and its own settings page');
+}
+
+// ── 侧边栏页面盖住对话时,它不再算「在屏幕上」(issue #79) ──────────────
+// DSH 在主槽位显示插件 / 技能 / 自动化任务页时并不释放对话的 mainView 持有量
+// (navigation 只有在面板回到对话、或另一会话顶进来时才 clearMain),所以
+// retainedBy.mainView 会说「s1 在屏幕上」,而 s1 其实被一页盖住了 ——「当前对话
+// 不提醒」于是把这条等待吞了。规则改成问 layout 自己的选择。
+async function panelCoversConversation() {
+  console.log('\n— a sidebar page covering the conversation is not "on screen" (issue #79) —');
+  const b = bootBundle({ withNotification: true });
+  const host = buildHost({ withSessionStatus: true });
+  let panel = null; // null = the conversation occupies the main slot
+  host.ctx.layout = { panelInfo: { getSnapshot: () => ({ activePanelId: panel }) } };
+  host.setFace({ sessionId: 's1', running: false, pending: [], nodes: [], partial: null });
+  const { mod, win, events } = b;
+  mod.apply(host.ctx);
+  win.__dshNotifyMe.onEvent = (kind, payload) => events.push({ kind, ...payload });
+  win.__dshNotifyMe.setConfig({
+    sound: false, language: 'zh', enabled: true, idleMinutes: 0,
+    currentHiddenOnly: true, donePolicy: 'smart',
+  });
+  // 0.1.6+ list shape: no `current`; the main slot's retention marks the session
+  host.setList({ ids: ['s1'], byId: { s1: { displayTitle: '主线', retainedBy: { mainView: 1 } } }, phase: 'ready' });
+  host.notifyList();
+
+  // 1) conversation visible: the wait is already on screen, so it stays quiet
+  events.length = 0;
+  host.setFace({ ...host.faceSnap(), running: true, pending: [approval('a:panel1')] });
+  host.notifyFace();
+  assert(events.filter((e) => e.kind === 'attention').length === 0,
+    'the approval stays quiet while the conversation is the visible panel');
+  assert(win.__dshNotifyMe.debug().onScreenSession === 's1', 'debug() names the on-screen session');
+
+  // 2) a sidebar page takes the main slot: the same wait must reach the user
+  panel = 'plugin-manager';
+  assert(win.__dshNotifyMe.debug().mainPanel === 'plugin-manager', 'debug() names the covering panel');
+  assert(win.__dshNotifyMe.debug().onScreenSession === null, 'nothing is on screen behind the panel');
+  assert(win.__dshNotifyMe.debug().currentSession === 's1',
+    'the host still retains s1 as its main session — the two facts stay distinct');
+  events.length = 0;
+  host.setFace({ ...host.faceSnap(), pending: [approval('a:panel2')] });
+  host.notifyFace();
+  assert(events.filter((e) => e.kind === 'attention').length === 1,
+    'an approval behind a sidebar page is news, got ' + JSON.stringify(events));
+
+  // 3) a completion there is news too (donePolicy "smart" keys off "on screen")
+  events.length = 0;
+  host.setFace({ ...host.faceSnap(), running: true, pending: [] });
+  host.notifyFace();
+  await sleep(400); // the done edge yields to an attention alert within 300ms
+  host.setFace({ ...host.faceSnap(), running: false });
+  host.notifyFace();
+  assert(events.filter((e) => e.kind === 'done').length === 1,
+    'a completion behind a sidebar page reaches the user, got ' + JSON.stringify(events));
+
+  // 4) back to the conversation: its own waits go quiet again
+  panel = null;
+  events.length = 0;
+  host.setFace({ ...host.faceSnap(), running: false, pending: [approval('a:panel3')] });
+  host.notifyFace();
+  assert(events.filter((e) => e.kind === 'attention').length === 0,
+    'returning to the conversation silences its own waits again');
+
+  console.log('panel-aware OK: a covering page makes the conversation alertable again, going back restores silence');
+}
+
+// ── 按钮给不出来时,审批正文自己说明白(issue #80) ───────────────────────
+// 页面的 Notification 构造器按规范带不了 actions;只有 Service Worker 的
+// showNotification 能画按钮。所以审批走到构造器 / 普通 worker 通道时,正文必须
+// 告诉用户「点开通知回到对话里裁决」,否则它看起来就是一条坏掉的审批。
+async function approvalBodyWhenButtonsImpossible() {
+  console.log('\n— an approval that cannot carry buttons says what to do (issue #80) —');
+  const answers = [];
+
+  // 1) no worker: the constructor channel, which cannot carry actions
+  const plain = bootBundle({ withNotification: true });
+  const hostPlain = buildHost({ withSessionStatus: true });
+  plain.mod.apply(hostPlain.ctx);
+  const winPlain = plain.win;
+  winPlain.__dshNotifyMe.setConfig({
+    sound: false, language: 'zh', enabled: true, quickActions: true, idleMinutes: 0,
+    currentHiddenOnly: false, attentionHiddenOnly: false,
+  });
+  hostPlain.setList({ ids: ['s1'], byId: { s1: { displayTitle: '主线', retainedBy: { mainView: 1 } } }, phase: 'ready' });
+  hostPlain.notifyList();
+  hostPlain.setStatus(new Map([['s1', statusRow(answerableApproval('a:hint1', null, answers))]]));
+  hostPlain.notifyStatus();
+  const n = plain.lastNotification();
+  assert(n, 'the approval reached the constructor channel');
+  assert(String(n.config.body).indexOf('点开通知回到对话里裁决') !== -1,
+    'the button-less approval says how to act, got ' + JSON.stringify(n.config.body));
+  assert(String(n.config.body).indexOf(' （点开') === -1,
+    'a full-width bracket needs no ASCII space before it, got ' + JSON.stringify(n.config.body));
+  assert(n.config.actions === undefined, 'the constructor cannot carry actions by spec');
+  const dbg = winPlain.__dshNotifyMe.debug();
+  assert(dbg.lastToastChannel && dbg.lastToastChannel.channel === 'constructor',
+    'debug() records the channel that posted, got ' + JSON.stringify(dbg.lastToastChannel));
+  assert(dbg.displayMode === 'browser', 'a normal window reads as the browser display mode');
+
+  // the copy follows the notification language, not a hard-coded zh string
+  winPlain.__dshNotifyMe.setConfig({ language: 'en' });
+  hostPlain.setStatus(new Map([['s1', statusRow(answerableApproval('a:hint2', null, answers))]]));
+  hostPlain.notifyStatus();
+  const n2 = plain.lastNotification();
+  assert(String(n2.config.body).indexOf('open the notification to decide') !== -1,
+    'the hint is localized, got ' + JSON.stringify(n2.config.body));
+  assert(String(n2.config.body).indexOf('点开通知') === -1, 'no zh copy leaks into the en hint');
+
+  // 2) worker bridge active: the buttons ARE drawn, so the hint must not appear
+  const shown = [];
+  const serviceWorkerStub = {
+    register() {
+      return Promise.resolve({
+        active: {},
+        showNotification(title, opts) { shown.push({ title, opts }); },
+        getNotifications() { return []; },
+      });
+    },
+    addEventListener() {},
+  };
+  const sw = bootBundle({
+    withNotification: true,
+    extend(sandbox, windowStub) {
+      sandbox.navigator = { serviceWorker: serviceWorkerStub };
+      windowStub.__DSH_BOOT__ = { entries: [{ id: 'dsh-notify-me', url: '/plugins/??dsh-notify-me/client.js&rev=eee' }] };
+    },
+  });
+  const hostSw = buildHost({ withSessionStatus: true });
+  sw.mod.apply(hostSw.ctx);
+  sw.win.__dshNotifyMe.setConfig({
+    sound: false, language: 'zh', enabled: true, quickActions: true, idleMinutes: 0,
+    currentHiddenOnly: false, attentionHiddenOnly: false,
+  });
+  await sleep(20); // register() resolves on a promise tick
+  assert(sw.win.__dshNotifyMe.debug().bridge === 'active', 'the worker bridge is active for this case');
+  hostSw.setList({ ids: ['s1'], byId: { s1: { displayTitle: '主线', retainedBy: { mainView: 1 } } }, phase: 'ready' });
+  hostSw.notifyList();
+  hostSw.setStatus(new Map([['s1', statusRow(answerableApproval('a:hint3', null, answers))]]));
+  hostSw.notifyStatus();
+  assert(shown.length === 1, 'the approval went out through the worker, got ' + shown.length);
+  assert(Array.isArray(shown[0].opts.actions) && shown[0].opts.actions.length === 2, 'the toast carries its buttons');
+  assert(String(shown[0].opts.body).indexOf('点开通知') === -1,
+    'a toast with buttons carries no "open it to decide" hint, got ' + JSON.stringify(shown[0].opts.body));
+  assert(sw.win.__dshNotifyMe.debug().lastToastChannel.channel === 'sw-actions',
+    'debug() records the button-carrying channel, got ' + JSON.stringify(sw.win.__dshNotifyMe.debug().lastToastChannel));
+
+  // 3) bridge active but the worker refuses the toast: the fallback body must
+  //    say how to act, since the channel that catches it has no buttons either
+  const refuseSw = {
+    register() {
+      return Promise.resolve({
+        active: {},
+        showNotification() { throw new Error('worker said no'); },
+        getNotifications() { return []; },
+      });
+    },
+    addEventListener() {},
+  };
+  const fb = bootBundle({
+    withNotification: true,
+    extend(sandbox, windowStub) {
+      sandbox.navigator = { serviceWorker: refuseSw };
+      windowStub.__DSH_BOOT__ = { entries: [{ id: 'dsh-notify-me', url: '/plugins/??dsh-notify-me/client.js&rev=fff' }] };
+    },
+  });
+  const hostFb = buildHost({ withSessionStatus: true });
+  fb.mod.apply(hostFb.ctx);
+  fb.win.__dshNotifyMe.setConfig({
+    sound: false, language: 'zh', enabled: true, quickActions: true, idleMinutes: 0,
+    currentHiddenOnly: false, attentionHiddenOnly: false,
+  });
+  await sleep(20);
+  hostFb.setList({ ids: ['s1'], byId: { s1: { displayTitle: '主线', retainedBy: { mainView: 1 } } }, phase: 'ready' });
+  hostFb.notifyList();
+  hostFb.setStatus(new Map([['s1', statusRow(answerableApproval('a:hint4', null, answers))]]));
+  hostFb.notifyStatus();
+  const n3 = fb.lastNotification();
+  assert(n3, 'a refusing worker still leaves the approval somewhere visible');
+  assert(String(n3.config.body).indexOf('点开通知回到对话里裁决') !== -1,
+    'the fallback after a refusing worker says how to act too, got ' + JSON.stringify(n3.config.body));
+
+  // 4) installed window (display-mode: standalone) that does draw the buttons:
+  //    the body still says how to act, because we cannot prove the platform
+  //    rendered them — issue #82 reported an installed Edge window without any
+  const standalone = bootBundle({
+    withNotification: true,
+    extend(sandbox, windowStub) {
+      sandbox.matchMedia = (q) => ({ matches: /standalone/.test(String(q)) });
+      sandbox.navigator = { serviceWorker: serviceWorkerStub };
+      windowStub.__DSH_BOOT__ = { entries: [{ id: 'dsh-notify-me', url: '/plugins/??dsh-notify-me/client.js&rev=ggg' }] };
+    },
+  });
+  const hostStand = buildHost({ withSessionStatus: true });
+  standalone.mod.apply(hostStand.ctx);
+  standalone.win.__dshNotifyMe.setConfig({
+    sound: false, language: 'zh', enabled: true, quickActions: true, idleMinutes: 0,
+    currentHiddenOnly: false, attentionHiddenOnly: false,
+  });
+  await sleep(20);
+  hostStand.setList({ ids: ['s1'], byId: { s1: { displayTitle: '主线', retainedBy: { mainView: 1 } } }, phase: 'ready' });
+  hostStand.notifyList();
+  hostStand.setStatus(new Map([['s1', statusRow(answerableApproval('a:hint5', null, answers))]]));
+  hostStand.notifyStatus();
+  assert(standalone.win.__dshNotifyMe.debug().displayMode === 'standalone',
+    'the installed window is detected, got ' + standalone.win.__dshNotifyMe.debug().displayMode);
+  assert(shown.length === 2, 'the installed window still gets the button channel, got ' + shown.length);
+  assert(String(shown[1].opts.body).indexOf('点开通知回到对话里裁决') !== -1,
+    'an installed window announces what to do even when buttons went out, got ' + JSON.stringify(shown[1].opts.body));
+
+  // 5) the worker registration failed at boot (issue #82): the first approval
+  //    that needs it retries once, so the next approval in that same window
+  //    comes back with its buttons instead of staying broken until a reload
+  let registerCalls = 0;
+  const flakySw = {
+    register() {
+      registerCalls += 1;
+      if (registerCalls === 1) return Promise.reject(new Error('no worker yet'));
+      return Promise.resolve({
+        active: {},
+        showNotification(title, opts) { shown.push({ title, opts }); },
+        getNotifications() { return []; },
+      });
+    },
+    addEventListener() {},
+  };
+  const retry = bootBundle({
+    withNotification: true,
+    extend(sandbox, windowStub) {
+      sandbox.navigator = { serviceWorker: flakySw };
+      windowStub.__DSH_BOOT__ = { entries: [{ id: 'dsh-notify-me', url: '/plugins/??dsh-notify-me/client.js&rev=hhh' }] };
+    },
+  });
+  const hostRetry = buildHost({ withSessionStatus: true });
+  retry.mod.apply(hostRetry.ctx);
+  retry.win.__dshNotifyMe.setConfig({
+    sound: false, language: 'zh', enabled: true, quickActions: true, idleMinutes: 0,
+    currentHiddenOnly: false, attentionHiddenOnly: false,
+  });
+  await sleep(20);
+  assert(retry.win.__dshNotifyMe.debug().bridge.indexOf('failed') === 0,
+    'the first registration failed, got ' + retry.win.__dshNotifyMe.debug().bridge);
+  hostRetry.setList({ ids: ['s1'], byId: { s1: { displayTitle: '主线', retainedBy: { mainView: 1 } } }, phase: 'ready' });
+  hostRetry.notifyList();
+  hostRetry.setStatus(new Map([['s1', statusRow(answerableApproval('a:hint6', null, answers))]]));
+  hostRetry.notifyStatus();
+  await sleep(20);
+  assert(retry.win.__dshNotifyMe.debug().bridge === 'active',
+    'the approval retried the registration, got ' + retry.win.__dshNotifyMe.debug().bridge);
+  const before = shown.length;
+  hostRetry.setStatus(new Map([['s1', statusRow(answerableApproval('a:hint7', null, answers))]]));
+  hostRetry.notifyStatus();
+  assert(shown.length === before + 1 && shown[shown.length - 1].opts.actions.length === 2,
+    'the next approval in that window carries its buttons again');
+
+  console.log('buttonless-hint OK: constructor/worker approvals say how to act, the button path stays clean');
 }
 
 (async () => {
@@ -4173,11 +5874,24 @@ function mutedSessionsUi() {
   await currentSessionTitle();
   await subagentSessions();
   await completionUnreadChannel();
+  await dockBadgeChannel();
+  await dockBadgeHostFailures();
+  await goalRoundsSilent();
   await quickActionsHost();
   await desktopRaiseChannel();
+  await macNativeClickPoll();
+await macHelperDiagnostics();
+  await winNativeToastClick();
+  await winNativeButtonless();
+  await winNativeSettledElsewhere();
+  notifyIcon();
   await soundSources();
+  await audioSleepWake();
+  await audioLateWake();
   uniqueToastTags();
   toastTagLimits();
+  await androidWorkerFallback();
+  languageModes();
   settingsSoundRows();
   await externalWebhooks();
   await hostBridgeLease();
@@ -4200,6 +5914,8 @@ function mutedSessionsUi() {
   await withdrawnOnReturn();
   await mutedSessionsHonoured();
   mutedSessionsUi();
+  await panelCoversConversation();
+  await approvalBodyWhenButtonsImpossible();
   console.log('\nALL SMOKE TESTS PASSED ✔');
   // Exit explicitly: marker-release timers stay armed on purpose (they mirror
   // browser behaviour) and would otherwise hold the loop open.

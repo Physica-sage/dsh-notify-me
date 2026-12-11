@@ -10,6 +10,12 @@
 #   relay         a same-origin route that lets the page reach an authenticated
 #                 notification gateway the browser cannot talk to.
 #
+# Native notification helpers ride along with the same entry: the macOS helper
+# (macos/DSH Notify.app) is used when it has been built, and on Windows the host
+# posts the native toasts by default — approvals with Approve / Reject buttons,
+# and the button-less "needs you" / "reply finished" alerts alike.
+# `winToast: { enabled: false }` turns the Windows ones off.
+#
 # HOW TO OVERRIDE
 # A profile patch row that names the same id REPLACES the entry's `config`
 # wholesale — the loader assigns the field, it does not deep-merge. So a
@@ -68,7 +74,7 @@
           includeSubagents: false
           turnEndThrottleMs: 15000
           titlePrefix: 'DSH'
-          language: 'auto'      # auto | zh | en
+          language: 'auto'      # auto | zh | zh-TW | en | ru
           pageLeaseMs: 60000    # 0 = no coordination with the page (duplicates while it is open)
           healthPath: '/__dsh-notify-me/host-fallback'
         # Patch 2: same-origin relay (page -> host -> gateway, host adds the
@@ -79,3 +85,14 @@
           path: ''              # exact route, e.g. /__dsh-notify-me/relay/<32 hex token>
           target: ''
           credentialsFile: ''
+          snippetLimit: 3000    # completion body excerpt cap (0 = off; else 100..10000)
+          bodyTemplate: ''      # optional JSON template, see "Same-origin relay"
+        # Native Windows toasts posted by the host. On by default whenever the
+        # host runs the Windows desktop shell: the host posts them through
+        # WinRT — approvals with Approve / Reject buttons, "needs you" and
+        # "reply finished" without buttons — and registers the HKCU protocol
+        # handler plus the AppUserModelId identity (with IconUri) on the first
+        # one (no admin rights needed). Set enabled: false to keep all three
+        # alerts on the page's own notification channel.
+        winToast:
+          enabled: true

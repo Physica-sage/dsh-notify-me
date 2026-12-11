@@ -13,7 +13,8 @@
 // `pageLeaseMs: 0`, language following the heartbeat, approval dedupe, the
 // per-session throttle, the subagent skip, the session title that names a body,
 // the copy that must match the page's toast verbatim, the reason suffix, one
-// credential retry on 401, and the health probe.
+// credential retry on 401, the Goal rounds that are steps rather than answers,
+// and the health probe.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -531,7 +532,148 @@ try {
     globalThis.fetch = realFetch;
   }
 
-  console.log('host fallback OK: lease gate, dedupe, throttle, subagent skip, mute, language, page-parity copy, retry, probe');
+  // 16) The page's external master switch travels with the heartbeat: with
+  // 「转发外部通知」off the host's fallback must not post to the gateway either.
+  // Otherwise turning the switch off only closes the page-side door and leaves
+  // the host's own open — the alert the user just switched off still arrives
+  // once the tab is closed, which is exactly the report this case comes from.
+  {
+    const calls = captureFetch();
+    const hostHalf = bootHost(baseConfig({ turnEndThrottleMs: 0 }));
+    await hostHalf.beat(JSON.stringify({ alive: false, external: { enabled: false, attention: true, done: true } }));
+    hostHalf.emit(ALPHA, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    hostHalf.emit(ALPHA, { type: 'approval/asked', data: { id: 'ap-off', toolName: 'shell' } });
+    await sleep(80);
+    assert(calls.length === 0, 'the external master switch off silences both kinds (got ' + calls.length + ')');
+
+    // Switching it back on resumes delivery: the last report wins, and it is a
+    // state the user wrote into the config, not a page heuristic the host
+    // cannot see.
+    await hostHalf.beat(JSON.stringify({ alive: false, external: { enabled: true, attention: true, done: true } }));
+    hostHalf.emit(ALPHA, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
+    await waitFor(() => calls.length === 1, 'a turn after the master switch was turned back on');
+
+    // 「转发「需要你」」off keeps approvals home while turns still go out.
+    calls.length = 0;
+    await hostHalf.beat(JSON.stringify({ alive: false, external: { enabled: true, attention: false, done: true } }));
+    hostHalf.emit(ALPHA, { type: 'approval/asked', data: { id: 'ap-kind', toolName: 'shell' } });
+    hostHalf.emit(ALPHA, { type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } });
+    await waitFor(() => calls.length === 1, 'a turn while approvals are switched off');
+    await sleep(60);
+    assert(calls.length === 1 && JSON.parse(calls[0].body).type === 'info',
+      'only the turn went out while 「需要你」 was off, got ' + JSON.stringify(calls.map((c) => JSON.parse(c.body).type)));
+
+    // 「转发「回复完成」」off is the mirror case.
+    calls.length = 0;
+    await hostHalf.beat(JSON.stringify({ alive: false, external: { enabled: true, attention: true, done: false } }));
+    hostHalf.emit(ALPHA, { type: 'turn/end', data: { turn: 4, reason: { kind: 'completed' } } });
+    hostHalf.emit(ALPHA, { type: 'approval/asked', data: { id: 'ap-kind-2', toolName: 'shell' } });
+    await waitFor(() => calls.length === 1, 'an approval while turns are switched off');
+    await sleep(60);
+    assert(calls.length === 1 && JSON.parse(calls[0].body).type === 'warning',
+      'only the approval went out while 「回复完成」 was off, got ' + JSON.stringify(calls.map((c) => JSON.parse(c.body).type)));
+
+    // A suppressed alert must not burn an approval id: the switch going back on
+    // before the user ever saw that id's ask is a fresh edge, not a repeat.
+    calls.length = 0;
+    await hostHalf.beat(JSON.stringify({ alive: false, external: { enabled: true, attention: true, done: true } }));
+    hostHalf.emit(ALPHA, { type: 'approval/asked', data: { id: 'ap-kind', toolName: 'shell' } });
+    await waitFor(() => calls.length === 1, 'the approval held back while the switch was off');
+    globalThis.fetch = realFetch;
+  }
+
+  // 17) A page that never reported its switches leaves the host on its profile
+  // opt-in: `hostFallback.enabled` is the operator's own statement, and silence
+  // by default would turn a configured fallback into a no-op.
+  {
+    const calls = captureFetch();
+    const hostHalf = bootHost(baseConfig({ turnEndThrottleMs: 0 }));
+    hostHalf.emit(ALPHA, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    await waitFor(() => calls.length === 1, 'a turn with no switch report at all');
+    globalThis.fetch = realFetch;
+  }
+
+  // 18) A Goal turn is one round of a longer job, not an answer: the round
+  // driver queues the next round as soon as the agent goes idle, and an
+  // intermediate round usually writes no `goal/change` at all, so every round
+  // ends its own turn. Reporting each one was a completion alert per round on a
+  // goal that runs for hours; only the round that takes the goal out of
+  // `active` is news.
+  {
+    const calls = captureFetch();
+    const hostHalf = bootHost(baseConfig({ turnEndThrottleMs: 0 }));
+    const goalChange = (operation, phase) => ({
+      type: 'goal/change',
+      data: {
+        kind: 'goal/change',
+        version: 1,
+        operation,
+        goal: { id: 'g1', revision: 1, objective: 'ship it', phase, maxGoalRounds: 20 },
+        roundsStarted: 1,
+        createdAt: 1,
+        updatedAt: 1,
+      },
+    });
+    hostHalf.emit(ALPHA, goalChange('create', 'active'));
+    hostHalf.emit(ALPHA, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    hostHalf.emit(ALPHA, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
+    await sleep(80);
+    assert(calls.length === 0, 'rounds of an active goal are not completions (got ' + calls.length + ' alerts)');
+
+    // The final round takes the goal out of `active` before its turn ends, so
+    // that one still reports — the job really did finish.
+    hostHalf.emit(ALPHA, goalChange('complete', 'complete'));
+    hostHalf.emit(ALPHA, { type: 'turn/end', data: { turn: 3, reason: { kind: 'completed' } } });
+    await waitFor(() => calls.length === 1, 'the round that completed the goal');
+    assert(JSON.parse(calls[0].body).type === 'info', 'the goal completion is the usual done alert, got ' + calls[0].body);
+
+    // A paused goal is the user's own stop, and a blocked one is the job giving
+    // up: both end the round with a real outcome and must be reported.
+    calls.length = 0;
+    hostHalf.emit(ALPHA, goalChange('create', 'active'));
+    hostHalf.emit(ALPHA, goalChange('pause', 'paused'));
+    hostHalf.emit(ALPHA, { type: 'turn/end', data: { turn: 4, reason: { kind: 'completed' } } });
+    await waitFor(() => calls.length === 1, 'the round that paused the goal');
+
+    // A host that restarted mid-goal has seen no `goal/change` yet: the phase
+    // it needs is the last lifecycle change still in the session log.
+    calls.length = 0;
+    const log = [
+      { type: 'turn/start', data: { turn: 1 } },
+      { type: 'goal/change', data: { kind: 'goal/change', version: 1, operation: 'create', goal: { id: 'g2', revision: 1, objective: 'resume', phase: 'active' } } },
+      { type: 'user/message', data: { role: 'user', content: 'keep going' } },
+    ];
+    const resumed = { header: { id: 'sess-goal-resumed', cwd: '/home/liegu/projects/atlas' }, seq: log.length, eventAt: (seq) => log[seq] };
+    hostHalf.emit(resumed, { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } });
+    await sleep(80);
+    assert(calls.length === 0, 'a goal created before this host started still silences its rounds (got ' + calls.length + ')');
+
+    // The seeded phase is not a one-shot: a lifecycle change that arrives later
+    // still wins, and it also stops the next turn from being swallowed.
+    hostHalf.emit(resumed, { type: 'goal/change', data: { kind: 'goal/change', version: 1, operation: 'block', goal: { id: 'g2', revision: 2, objective: 'resume', phase: 'blocked', blockedReason: { code: 'model-reported', message: 'cannot reach the gateway' } } } });
+    hostHalf.emit(resumed, { type: 'turn/end', data: { turn: 2, reason: { kind: 'completed' } } });
+    await waitFor(() => calls.length === 1, 'the round that blocked the goal');
+
+    // The restart scan is bounded, and the bound fails toward announcing: a log
+    // long enough that the only lifecycle change sits outside the window reads
+    // as "no goal", so the turn end is reported rather than swallowed, and the
+    // first turn end after a restart never walks an unbounded log.
+    calls.length = 0;
+    const beyondSeq = 50001;
+    const beyond = {
+      header: { id: 'sess-goal-beyond', cwd: '/home/liegu/projects/atlas' },
+      seq: beyondSeq,
+      // Seq 0 is the only lifecycle change, and the window does not reach it.
+      eventAt: (seq) => (seq === 0
+        ? { type: 'goal/change', data: { kind: 'goal/change', version: 1, operation: 'create', goal: { id: 'g3', revision: 1, objective: 'ancient', phase: 'active' } } }
+        : { type: 'turn/end', data: { turn: seq, reason: { kind: 'completed' } } }),
+    };
+    hostHalf.emit(beyond, { type: 'turn/end', data: { turn: beyondSeq, reason: { kind: 'completed' } } });
+    await waitFor(() => calls.length === 1, 'a goal older than the restart scan window');
+    globalThis.fetch = realFetch;
+  }
+
+  console.log('host fallback OK: lease gate, dedupe, throttle, subagent skip, mute, external switches, goal rounds, language, page-parity copy, retry, probe');
 } finally {
   globalThis.fetch = realFetch;
   fs.rmSync(tempDir, { recursive: true, force: true });

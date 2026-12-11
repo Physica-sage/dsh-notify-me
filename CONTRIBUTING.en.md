@@ -25,7 +25,7 @@ When `lib/focus-window.ps1` changes, also run the raise script manually; it has 
 - New setting: a default in `DEFAULTS`, a row in the settings panel, and a state-machine case in `smoke/smoke-test.cjs`.
 - `lib/index.js`: host-side logic and the raise-window loopback route. Explain the motive before changing its gate; that route is the plugin's external security boundary.
 - `package.json`: the `files` whitelist decides what ships, so add new files there if they should be published. The `dsh.compatibility` release table is filled by the maintainer after real testing; do not add unverified versions.
-- Docs: `README.md` and `README.en.md` change together.
+- Docs: `README.md` and the three translations under `docs/` (`README.en.md`, `README.zh-TW.md`, `README.ru.md`) change together.
 - Do not commit `AGENTS.md`, `temp-*`, `node_modules/`, or `.npm-cache/`; `.gitignore` already covers them.
 
 ## Tests
@@ -34,7 +34,7 @@ When `lib/focus-window.ps1` changes, also run the raise script manually; it has 
 
 ## Credits
 
-External PRs are rewritten and landed by the maintainer: the original commit is not reused, no `Co-authored-by` trailer is added, and the contributor is credited in the README table. Credits live in the README alone: `CHANGELOG` and release notes record behaviour and docs changes only, never a credit list. Commit identity is handled by the maintainer at landing time, so no adjustment is needed in the PR.
+External PRs are rewritten and landed by the maintainer: the original commit is not reused, no `Co-authored-by` trailer is added, and the contributor is credited in the avatar row and folded table of the README's credits section. Credits live in the README alone: `CHANGELOG` and release notes record behaviour and docs changes only, never a credit list. Commit identity is handled by the maintainer at landing time, so no adjustment is needed in the PR.
 
 ## Security
 

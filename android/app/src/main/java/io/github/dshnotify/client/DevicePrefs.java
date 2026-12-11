@@ -40,7 +40,7 @@ public final class DevicePrefs {
   public String name() { return prefs.getString("name", "Android"); }
   public String binding() { return prefs.getString("binding", ""); }
   public boolean paired() { return !binding().isEmpty() && !base().isEmpty(); }
-  public void clear() { prefs.edit().remove("credential").remove("iv").remove("base").remove("binding").commit(); }
+  public void clear() { prefs.edit().remove("credential").remove("iv").remove("base").remove("binding").remove("open_target_package").commit(); }
   public void token(String value) {
     synchronized (DevicePrefs.class) {
       if (!value.equals(prefs.getString("token", ""))) {
@@ -53,4 +53,6 @@ public final class DevicePrefs {
   public long revision() { return prefs.getLong("revision", 1); }
   public String status() { return prefs.getString("status", "等待配对"); }
   public void status(String value) { prefs.edit().putString("status", value).apply(); }
+  public String preferredPackage() { return prefs.getString("open_target_package", ""); }
+  public void preferredPackage(String value) { prefs.edit().putString("open_target_package", value == null ? "" : value.trim()).apply(); }
 }

@@ -2,6 +2,596 @@
 
 All notable changes to **dsh-notify-me** are documented here.
 
+## [1.28.10] — 2026-12-08
+
+装成应用的窗口里审批通知一直没有按钮：`#80` 修完之后同一个现象又在 Computer Use 的应用同意上复现（[#82](https://github.com/chromoany/dsh-notify-me/issues/82)，报告 [glvaper](https://github.com/glvaper)）。这次没去问报告人要数据，直接沿注册路径查——Service Worker 注册在启动时失败一次就再也不重试，那个窗口整场都只能走没有按钮的通道。
+
+### 修复
+
+- **装成应用的窗口里注册失败一次，按钮就整场不来**（[#82](https://github.com/chromoany/dsh-notify-me/issues/82)）：`ensureActionBridge()` 只在页面启动时注册一次，失败后记成 `failed: …` 就再也不尝试。PWA 冷启动那一下失败，之后每条审批都落到构造器通道，而同一审批在标签页里有按钮。现在第一条需要按钮的审批会先重试一次注册（`retryActionBridge()`，一个窗口只试一次），成功则后续审批恢复按钮。
+- **装成应用的窗口里，审批正文一律带上「（点开通知回到对话里裁决）」**：本地没法确认 Edge 在安装后的窗口里到底画不画 `actions`（这台机器的通知被系统静音，UI Automation 连一个 toast 都抓不到），所以宁可多说一句，也不让通知看起来是坏的。标签页里走按钮通道时正文不加。
+- `debug()` 新增 `bridgeRetried`：这次窗口是否已经为失败的注册重试过。
+
+### 测试
+
+- `approvalBodyWhenButtonsImpossible()` 补两个用例：`display-mode: standalone` 时即使按钮通道可用，正文也带提示、`debug().displayMode === "standalone"`；启动注册失败后来了审批，注册被重试一次，下一条审批恢复 `showNotification` 的两个按钮。
+
+### 文档
+
+- 四份 README 的「提醒方式」改写「装成应用的窗口」那一段：注册失败重试一次、那里一律加提示。
+- 致谢表 [@glvaper](https://github.com/glvaper) 那一行补上 #82。
+- 「提醒时机」里那句自相矛盾的话改掉了（「有真按钮的通道不加这句」紧接「装成应用的窗口里一律加上」），现在明说装成应用的窗口是例外、即便按钮画得出来也加；「需要你操作」与「提醒方式」两段不再逐个罗列平台，渠道差异统一指向「提醒渠道」。
+- 「安装」开头补上前置条件：DSH `0.2.0-rc.1` 至 `0.3.0` 之前、命令行装要 Node 18 及以上（此前只在「兼容性」里写）。
+- 首屏简介由 8 条压到 6 条（Android Chrome 的 `Illegal constructor` 与五档语言已在「已知限制」讲清），两张下载角标合成一张，目录从 6 项补到 9 项。
+- `debug()` 的注释拆成四行：通道 / 平台 / 眼前 / 通知去留。
+
+## [1.28.9] — 2026-12-06
+
+侧边栏里的插件页盖住对话时，提醒反而全被吞掉（[#79](https://github.com/chromoany/dsh-notify-me/issues/79)，报告 [dawn2766](https://github.com/dawn2766)），以及页面拿不到按钮时，审批通知不肯说清该怎么办（[#80](https://github.com/chromoany/dsh-notify-me/issues/80)，报告 [glvaper](https://github.com/glvaper)）。两个现象同源的一半在宿主那边，插件这边能改的是「谁算在屏幕上」与「说不说出下一步」。
+
+### 修复
+
+- **打开插件 / 技能 / 自动化任务页后，「当前对话不提醒」把整段提醒都吞掉**（[#79](https://github.com/chromoany/dsh-notify-me/issues/79)）：DSH 把主槽位从对话换成插件页、技能页或自动化任务页时，并不会释放对话的 `retainedBy.mainView` 持有量——`navigation.ts` 只在面板回到对话、或另一个会话顶进来时才 `clearMain`——于是宿主和我们自己都还认为那个对话「在屏幕上」。插件现在的「在屏幕上」直接问 layout 服务的 `panelInfo.activePanelId`：主槽位被任何页占着，就当作对话不在眼前，`currentHiddenOnly` 不再静音，`donePolicy: smart` 也照常提醒。对话本身仍是宿主的「主会话」（`currentSessionId()` 不动），子代理静音、对话标题、完成正文的取文都按原来的主会话走；切回对话后同一套规则立刻恢复安静。
+- **那种状态下列表也不会出现绿点**：这是宿主 `ui-session` 自己的判定（`isMain` 同样只看 `retainedBy.mainView`），插件写不了那个状态。现在 `debug().onScreenSession` 与 `debug().mainPanel` 分别给出「用户眼前是哪个对话」与「是谁盖住了它」，报告问题时一眼能看清是哪一层，已在上游单独说明。
+
+### 变更
+
+- **按钮画不出来时，审批正文自己说明白**（[#80](https://github.com/chromoany/dsh-notify-me/issues/80)）：页面的 `new Notification()` 按规范带不了 `actions`，只有 Service Worker 的 `showNotification` 能画按钮；审批走到构造器或普通 worker 通道时，正文末尾补一句「（点开通知回到对话里裁决）」，点开仍是抬窗 + 切会话，等待不会过期。按通知语言给简中 / 繁中 / 英 / 俄四份文案，带按钮的那条通道不加这句。
+- `debug()` 新增 `lastToastChannel`（最近一条通知走的哪条通道：`win-native` / `mac-native` / `sw-actions` / `constructor` / `worker` / `refused`）与 `displayMode`（`standalone` = 安装成应用后打开的窗口 / `browser`），设置页「运行环境与诊断」同步。
+
+### 测试
+
+- `smoke/smoke-test.cjs` 新增 `panelCoversConversation()`：假 layout 服务把主槽位切到插件页后，被盖住的审批与完成都要发提醒（`currentHiddenOnly` 与 `donePolicy: smart` 都开着），切回对话后重新安静；断言 `debug().onScreenSession` / `mainPanel` / `currentSession` 三个口径互不串味。
+- 新增 `approvalBodyWhenButtonsImpossible()`：没有 Service Worker 时审批走构造器，正文带提示、`actions` 未定义、`lastToastChannel.channel === "constructor"`、`displayMode === "browser"`，切英文后提示跟着变；桥接可用时审批走 `showNotification` 带两个按钮、正文不带提示、通道记 `sw-actions`；桥接可用但 worker 拒收时，兜底到构造器的那条正文同样带提示。
+
+### 文档
+
+- 四份 README（`README.md` 与 `docs/README.{en,zh-TW,ru}.md`）：提醒时机补上「侧栏切到插件页后按不在眼前处理」与「按钮画不出来时正文补一句」，`debug()` 字段表补 `onScreenSession` / `mainPanel` / `lastToastChannel` / `displayMode`。
+- 致谢区加入 [@glvaper](https://github.com/glvaper)（#80，头像 `docs/contributors/glvaper.png` 48×48），[dawn2766](https://github.com/dawn2766) 那一行补上 #79；#76–#78 的「未发布」改为 1.28.8。
+
+## [1.28.8] — 2026-12-04
+
+Windows 上点通知会弹出命令行窗口，跳转也慢（[#76](https://github.com/chromoany/dsh-notify-me/issues/76)、[#77](https://github.com/chromoany/dsh-notify-me/issues/77)，报告 [msTemp001](https://github.com/msTemp001)、[dawn2766](https://github.com/dawn2766)）：1.28.6 起点击一律由 DCOM 拉起 COM 激活器，而 PowerShell 是控制台程序，那条路径总会分配一个控制台；默认终端是 Windows Terminal 时这个控制台成为一个可见的 Terminal 标签，还要等约 1.2 秒的 PowerShell 冷启动。两个现象同源。
+
+### 修复
+
+- **点击通知弹出 PowerShell 窗口**（[#76](https://github.com/chromoany/dsh-notify-me/issues/76)）：注册表里的 `LocalServer32` 改成 `conhost.exe --headless powershell.exe …`，由 headless 的 conhost 承载控制台，不再向桌面要窗口。实测冷启动 841–941 ms（原来 1199 ms），激活期间/之后没有新增可见窗口，点击链路（含系统兜底冷启动）不再出现任何 Terminal 标签。发 Toast 之前宿主仍会先用同样命令把激活器起好，系统激活时直接复用（十几毫秒）；预热进程随通知而起，空闲 10 分钟自退，宿主停止、插件卸载或宿主进程意外退出时自行结束（卸载时用 `taskkill /T` 连控制台树一起收，异常退出由 `-WatchPid` 看门狗兜住）——不是开机常驻。
+- **注册时闪 `reg.exe` 黑框**：`lib/win-toast.js` 里两处 `execFile("reg", …)` 补 `windowsHide`（Node 默认 `false`），第一次发通知不再闪窗。
+
+### 变更
+
+- **点击到抬窗的等待**（[#77](https://github.com/chromoany/dsh-notify-me/issues/77)）：抬窗改用按需编译的原生 helper（`lib/win-focus-host.cs`，GUI 子系统，不分配控制台）：实测窗口已在前台时进程 71 ms、图标化窗口从调用到 `FOCUSED=1` 66 ms，原来那条 PowerShell 要 440–1000 ms；首次使用当场编译约 250 ms，插件激活时已在后台编译，机器上没有 .NET Framework 编译器则退回原脚本。页面动作探针从 1.5 秒收到 0.3 秒，探针是 loopback 上只读内存的 GET，代价可以忽略；页面发现点击的延迟从最多 1.5 秒降到最多 0.3 秒。
+
+### 测试
+
+- `smoke/win-toast-test.mjs`：断言先起 `conhost --headless` 包住的激活器、再起 helper；第二条通知复用同一进程；注册命令含 `--headless` 且不再含 `-WindowStyle Hidden`；所有 `reg.exe` 调用都带 `windowsHide`；动作探针为 300 ms；新增 dispose 用例，卸载时预热进程被 kill。
+- `smoke/host-route-test.mjs`：在临时 profile 里真编译一次 focus helper 并走一遍抬窗路由，断言 200/202 与 `DETAIL:` 行；没有编译器时断言安静地跳过。
+
+### 文档
+
+- 四份 README：抬窗一节写明原生 helper 与 PowerShell 兜底、实测 66–71 ms；`LocalServer32` 一节改写为 `conhost --headless` 及零窗口实测；动作探针 1.5 秒 → 0.3 秒并说明原因；删掉「冷启动几十毫秒」的错误说法；「已知限制」改写为「兜底冷启动慢约 0.85–0.95 秒但不再露窗」与 10 分钟驻留。
+
+## [1.28.7] — 2026-12-01
+
+macOS 桌面端两个「看起来像插件坏了」的坑（[#75](https://github.com/chromoany/dsh-notify-me/issues/75)，报告 [lhy1111](https://github.com/lhy1111)）：助手晚于 DSH 编译时永远认不出来，以及系统在「镜像或共享屏幕」时把通知整体静音、插件侧完全看不见。后者是系统行为，不是插件缺陷，只能写进文档。
+
+### 修复
+
+- **助手在 DSH 启动之后才编译好，就再也认不出来**（[#75](https://github.com/chromoany/dsh-notify-me/issues/75)）：`lib/mac-notify.js` 把「助手是否可用」算成挂载时的一次性常量（`existsSync(binaryOf(appPath))`），之后 `GET` 恒回 `enabled: false`、`POST` 恒 `501`，助手后来编译好了也不会恢复，只能重启宿主。现在改成惰性复查的 `helperState()`，每次请求都重新看盘；第一次发现助手时还会补一次 `lsregister -f`——宿主直接 spawn 助手、不经 LaunchServices，缺这条注册时 `requestAuthorization` 直接回 `ERROR=not-authorized`，系统连授权窗都不弹。探测结果同时带上 `reason`（`helper-missing` / `disabled`），页面据此区分「没编译」与「主动关掉」。
+- **助手缺席时「试一试」仍报「已发送」**：`canToast()` 在 `macNative.enabled` 为假时会回落到 `Notification.permission`，而 macOS 桌面壳里它恒为 `granted`，于是页面的 `new Notification()` 交出去就没了、设置页却显示发送成功。现在 `runTest()` 遇到 `reason === "helper-missing"` 直接说「没找到 macOS 助手」；点测试前还会重新探测一次，助手在这期间编译好就能立刻用上。
+
+### 变更
+
+- 设置页「运行环境与诊断」新增一行「macOS 通知助手」：已就绪时带上助手最近一次的返回（`OK` / `ERROR=…`，此前只藏在 `debug().macNativeLast` 里），未编译、已关闭、探测失败各有对应文案。
+
+### 测试
+
+- `smoke/mac-notify-test.mjs`：新增「挂载后才编译」用例——先报 `helper-missing`，写入二进制后下一次 `GET` 转 `enabled: true`，且 `lsregister -f` 恰好补一次、之后不再重复；新增 `macNotify.enabled: false` 用例，`GET` 报 `disabled`、`POST` 501。
+- `smoke/smoke-test.cjs`：新增 `macHelperDiagnostics()`，在 macOS 桌面环境下渲染设置页，断言诊断行写「未编译」、点「试一试」会说没找到助手而不是「已发送」；助手出现后同一个按钮能正常发出，诊断行转为「已就绪」。
+
+### 文档
+
+- 四份 README 的 macOS 章节补上「当镜像或共享屏幕时」这条系统设置（DisplayLink / Sidecar / KVM / 虚拟显示器 / 录屏 / 会议共享屏幕都会触发，`donotdisturbd` 判 `display shared`，插件侧无感），以及首次授权弹窗只出现一次、编译晚于启动不必重启宿主、新的诊断行。
+
+## [1.28.6] — 2026-12-01
+
+Windows 上不再按 build 号分流激活路线：按钮与正文点击一律进 AUMID 挂的 COM 激活器（[#74](https://github.com/chromoany/dsh-notify-me/issues/74)，报告 [baolang00](https://github.com/baolang00)）。Windows 11 23H2（22631）的实测证实 `activationType="protocol"` 的点击根本不会被派发——与 19045 上的 [#41](https://github.com/chromoany/dsh-notify-me/issues/41) 是同一种失败，而 COM 激活器在 19045、22631、26200 上都收到了点击。
+
+### 修复
+
+- **22631 上审批 Toast 的按钮点了没反应**（[#74](https://github.com/chromoany/dsh-notify-me/issues/74)，报告 [baolang00](https://github.com/baolang00)）：自 1.25.0 起按 `osBuild < 22000` 分流——Windows 10 装真实 COM 激活器，Windows 11 只在 `CustomActivator` 里留一个空 CLSID 存根，指望系统照 XML 派发 `activationType="protocol"`。那条「Windows 11 会派发」的行为只实测于 26200；22631 上 TWinUI 事件日志没有任何激活记录，点击只把通知收掉，动作目录一个文件都没多出来。现在协议路线整体删除：`WIN_ACTIVATION_BUILD`、`comActivation` 与生成 `notify-handler.vbs` 的那套代码一并去掉，`activationType` 恒为 `background`，`LocalServer32` 在任何 build 上都指向 `lib/win-toast-activator.ps1`。不再猜 build——这个猜测已经错了两次（[#41](https://github.com/chromoany/dsh-notify-me/issues/41)、[#74](https://github.com/chromoany/dsh-notify-me/issues/74)）。
+- **升级后不留悬空注册**：升级的 profile 里还留着旧版写的 `HKCU\Software\Classes\dsh-notify-me` 协议键与它指向的 `notify-handler.vbs`。现在注册时先 `reg delete HKCU\Software\Classes\dsh-notify-me /f`，删键成功才删那份 VBS，注册表里不会出现指向已删文件的入口，旧 Toast 上的残留点击也就不会弹 WSH「找不到脚本」。两步都是尽力而为，失败不影响注册本身。
+
+### 测试
+
+- `smoke/win-toast-test.mjs`：注册断言从「Windows 11 七条 / Windows 10 八条」改成「先 `reg delete` 旧协议键，再写 `DisplayName` / `CustomActivator` / `IconUri` / `LocalServer32`」；先预置一份 `notify-handler.vbs`，断言删键成功后被删掉；payload 断言 `comActivation` 已不存在；`osBuild: 19045` 的分支用例整段删除；`lib/win-toast.ps1` 的断言改为恒有 `$activationAttribute = ' activationType="background"'`、不含 `comActivation`；失败重试用例的第一条失败命令变成被忽略的 `reg delete`。
+
+### 文档
+
+- 四份 README（zh / en / zh-TW / ru）把「Windows 11 走协议派发、Windows 10 走 COM 激活器」整段换成单一 COM 路线：`activationType="background"`、`LocalServer32`、旧协议键的清理，以及为什么不再按 build 分流（microsoft-ui-xaml#1939 的修复只进了 18967 之后的预览分支，没进 19041 / 19045 的服务分支）。
+- `docs/console-config*.md` 的 `winToast` 说明、`docs/testing*.md` 的测试描述同步；设置页「快速裁决」的提示不再说 Windows 11 派发协议点击。
+
+## [1.28.5] — 2026-11-30
+
+页面桥接路由改为始终注册：`hostFallback` 与 `relay` 都关闭时，`GET` / `HEAD` 回无正文的 `204`，`POST` 回 `404`，默认安装里每 60 秒一次的探测不再往 DevTools 里刷一条失败的 404（[#73](https://github.com/chromoany/dsh-notify-me/issues/73)，报告 [abworks-dev](https://github.com/abworks-dev)）。客户端早已把 204 归入 `unavailable`，页面侧无需改动。
+
+### 变更
+
+- **页面桥接路由改为常驻**：此前 `BRIDGE_ROUTE` 只在 `hostFallback.enabled` 或 `relay.enabled` 为真时注册，默认安装下页面的 60 秒探测每次都拿 404——客户端把它当「宿主没有兜底」正确处理，但 DevTools 里堆积的失败请求会盖住真正的网络错误。现在 `createBridgeHandler` 先看两个模块是否启用：都关时 `GET` / `HEAD` 回无正文的 `204`（新增 `respondEmpty()`，`respond()` 总会写 JSON 体），`POST` 回 `404 {reason:'bridge-disabled'}`（没有租约可续），其它方法仍回 `405`；任一启用时行为与之前完全一致（照过闸门、照回状态体与租约）。
+- **无桥的 204 不过闸门**：它不含状态、版本、`relay.path` 与任何租约，没有可保护的内容；若照走 `guardRequest`，隧道/反代下未配 `allowedOrigins` 的默认安装会从安静的 204 变成 `403 bad-host`，而页面把闸门拒绝读成需要运维处理的故障——可这条路用户根本没有可修的配置。启用状态的闸门不变。
+
+### 测试
+
+- `smoke/host-route-test.mjs`：默认组合的路由数 2 → 3，新增关闭状态下 `GET` → `204` 无正文、`POST` → `404` 的断言。
+- `smoke/page-bridge-test.mjs`：默认组合的期待从「只注册 focus / icon」改为「多一条 bridge 探测」，并逐项钉住 204 无正文与 `cache-control: no-store`、HEAD 同样 204、POST 404 `bridge-disabled`、PUT 405，以及外来 `Host` 仍拿到 204（关闭分支不过闸门的证据）。
+
+### 文档
+
+- 四份 README 的「两个路由的契约」改为「始终注册；关闭时 GET/HEAD 204、POST 404；无桥探测不过闸门」。
+- `docs/console-config.md` 与 `docs/console-config.en.md` 的 `hostBridge.state` 说明补上「新版回 204、老宿主是未注册的 404，都算 `unavailable`」。
+
+## [1.28.4] — 2026-11-30
+
+Windows 原生通道两处收口：Windows 10 的 COM 激活器到点后真的退出（[#71](https://github.com/chromoany/dsh-notify-me/issues/71)，报告 [fgql](https://github.com/fgql)）；同一审批在手机端被裁决后，电脑端的原生 Toast 立即收起（[#72](https://github.com/chromoany/dsh-notify-me/issues/72)，报告 [No0-machine](https://github.com/No0-machine)）。
+
+### 修复
+
+- **Windows 10 的激活器到点不退出**（[#71](https://github.com/chromoany/dsh-notify-me/issues/71)）：`Quit` 由 `System.Threading.Timer` 在线程池线程上调用，`PostQuitMessage` 只把 `WM_QUIT` 投给调用它的那个线程，主线程的 `GetMessage` 因此永远等不到，`Idle.Dispose()`、`CoRevokeClassObject()` 与 `exit 0` 全成了死代码——托盘退出后留下一个隐藏的 `powershell.exe`，整个会话都在。现在启动时用 `GetCurrentThreadId()` 记下消息循环线程、先用 `PeekMessage(..., PM_NOREMOVE)` 把它的队列建出来，计时器回调改成 `PostThreadMessage(MainThreadId, WM_QUIT, ...)`，投递失败则 `Environment.Exit(0)`；`Touch()` 与收尾共用一把锁加 `Stopping` 标志，点击撞上正在释放的计时器不会出错。
+- **手机端裁决审批后，电脑端的原生审批 Toast 不收起**（[#72](https://github.com/chromoany/dsh-notify-me/issues/72)）：带按钮的原生 Toast 用 `scenario="reminder"` 发出去，Windows 不会自己折叠，原本只有 `decidePending()`（页面或通知按钮上的点击）与回到页面时的 `withdrawToasts()` 会撤回它。同一个审批在手机上（DSH Go 走 Remote / Relay）被答掉时这两条都不跑，页面上只剩 `unmarkAttention()` 的 teardown，而它只关 Service Worker 的 Web Notification，原生 Toast 就停在屏幕上直到别的东西把它关掉。现在 `unmarkAttention()` 同时关闭 `trackToast()` 登记过的句柄（新增 `closeTrackedToast()`），Windows 原生 Toast、macOS 助手通知与页面通知三种通道都随等待一起收回，重复快照不会重复撤回。
+
+### 测试
+
+- `smoke/win-toast-test.mjs` 钉住激活器不再声明 `PostQuitMessage`、`GetCurrentThreadId()` 与 `PostThreadMessage(MainThreadId, WM_QUIT` 成对出现、`PeekMessage(out warmup` 在 `new Timer(` 之前、`Environment.Exit(0)` 兜底、尾部按毫秒传 `$ACTIVE_MINUTES`。
+- `smoke/smoke-test.cjs` 新增 `winNativeSettledElsewhere()`：stub 顶掉 `/__dsh-notify-me/win-toast`，先让一条审批发出原生 Toast，等它的 POST 链落定后把这条等待标成已结束，断言收到一条带该 tag 的 `remove`，再推一次快照断言不重复撤回；把 `closeTrackedToast()` 那行注释掉，这条用例会以「只有发 Toast 的记录、没有 remove」失败。
+
+### 文档
+
+- 四份 README 的「自动消失与收起」「离开时保留」两处补上「同一审批在手机端被裁决时随等待一起收回」。
+- 致谢表把 #71 记到 [fgql](https://github.com/fgql) 行，新增 [No0-machine](https://github.com/No0-machine) 的 #72 报障记录与 `docs/contributors/No0-machine.png`。
+
+## [1.28.3] — 2026-11-28
+
+Windows 原生审批 Toast 的按钮顺序与 dsh 页内审批卡对齐，并给两个按钮上色（[#70](https://github.com/chromoany/dsh-notify-me/issues/70)）；俄语文档跟进 1.28.x 的 relay 措辞（[#69](https://github.com/chromoany/dsh-notify-me/pull/69)，作者 aleXela17）。
+
+### 修复
+
+- **原生审批 Toast 的「同意 / 拒绝」与 dsh 卡片左右相反**（[#70](https://github.com/chromoany/dsh-notify-me/issues/70)）：页内审批卡把「拒绝」放在左边，Windows 原生 Toast 却按 approve 在前声明 actions，Windows 又从左往右画，最左边那个按钮成了「同意」——习惯卡片位置的人一点就放行。现在原生 XML 与 Web 通知的 actions 都改成 reject 在前，和卡片一致。Windows 10 build 19041 以上再给两个按钮上色：拒绝 `hint-buttonStyle="Critical"`（红）、同意 `"Success"`（绿），并加 `useButtonStyle="true"`；更老的系统不认这些属性，保持无样式，不因为一个渲染属性把 Toast 发丢。
+
+### 测试
+
+- `smoke/win-toast-test.mjs` 钉住 actions 块里 reject 在 approve 之前、两种 `hint-buttonStyle` 与 `-ge 19041` 门槛、`$toastStyle` 进了 `<toast>`；`smoke/smoke-test.cjs` 的 Web 通道断言从 approve/reject 改为 reject/approve。
+
+### 文档
+
+- 俄语 README 与 testing 文档同步 1.28.x 的 relay 措辞（`соберёт` / `собирается` / `страница` / `предупреждение`），保留原文的 `« »` 引号风格，只取措辞（[#69](https://github.com/chromoany/dsh-notify-me/pull/69)，作者 aleXela17）。
+- 致谢表把 #69 记到 aleXela17 行；README 致谢区去掉上方的引导句，补上 blue-bottle 的 #57 报障记录（[#57](https://github.com/chromoany/dsh-notify-me/issues/57)）。
+
+## [1.28.2] — 2026-11-27
+
+一次代码复查的七处收口（清单由 chromoany 提供；其中「DSH 0.2.x 桌面壳上整条通知链静默」一处由 [Yan-Jack-jie](https://github.com/Yan-Jack-jie) 在 [#68](https://github.com/chromoany/dsh-notify-me/pull/68) 中定位并修复）：宿主侧两个可选模块各一处健壮性缺口、一条启动即熔断的绑定路径、Windows 原生通道一处静默失效、模板与包页各一处文档缺口。
+
+### 修复
+
+- **DSH 0.2.x 桌面壳上「需要你」与「回复完成」从不触发**（[#68](https://github.com/chromoany/dsh-notify-me/pull/68)，作者 [Yan-Jack-jie](https://github.com/Yan-Jack-jie)）：`apply()` 启动时 `bindUiSession()` 读取 `uiSession.sessionStatus`，而在把 `uiSession` 解析为 scoped 代理的宿主上，这个嵌套服务的读取被 cordis 守卫抛出 `cannot get property "uiSession.sessionStatus" without inject`；异常冒泡到 watcher 外层 `catch`，`init failed` 直接把整个提醒 watcher 关掉，`debug().uiSession` 恒为 `unbound`。现在 `interactionStore()` 对 `sessionStatus` 与 `pendingInteractions` 各读各的 guard，读不到前者就回退后者；`apply()` 与 1.5 秒重试两处的 `bindUiSession()` 也加了 guard，一次绑定失败不再拖垮控制器路径。不改 `inject`：0.1.0/0.1.1 宿主没有 `uiSession`，硬加会把它们全部 gate 掉。
+- **Windows Toast 激活注册失败一次就永久失效**：`registerToastApp()` 把 `false` 缓存进 `appReady`，调用处又丢掉返回值，所以杀软拦 `reg.exe`、注册表被锁这类瞬时失败之后，本次宿主生命周期内所有原生 Toast 的按钮与正文点击静默失灵，日志里一个字都没有，`debug().winNative.last` 也看不出原因。现在失败不缓存、记一行 warning（含失败的 `reg` 子命令与 stderr 首行）、5 分钟后随下一次 Toast 整轮重试，只有成功才缓存；页面侧会看到 `ok:activation-unavailable`。顺手补掉两处会让整个 POST 挂掉的同步抛错（`execFile` 抛而非回调、幂等的 `reg add` 之外没有任何兜底）。
+- **同源中继没有速率限制**：本机同源页面可以无限 POST，每一次都真实转发到网关。闸门已经把来源锁死在本机，正常页面不会这样；但页面一旦被注入或脚本跑成循环，网关就会被刷。现在同一来源地址每分钟最多 60 次转发，超出回 `429 {reason:'rate-limited'}`，这一次既不读 body 也不碰网关，日志留一行 warning。限流排在闸门与意图头之后，被拒的跨站请求不消耗配额。
+- **`attentionKeysFired` 只增不删**：见过一个 pending key 就留一条布尔，桌面端常驻整天会攒到几千条，严格说是无界的。现在按 FIFO 淘汰、上限 4000 条；key 全局单调递增（`approval:N`），被淘汰的老 key 不可能还在待处理列表里，所以不会重复提醒。
+- **重启后首次 `turn/end` 会全量倒扫日志**：会话有 10 万事件时从 `seq-1` 一路走到 0。现在扫描窗口封顶 5 万条，超出按「这一刻没有 Goal」处理——fail-open，宁可多提醒一次也不吞掉提醒；每个会话仍然只扫一次。
+
+### 文档
+
+- **npm 包页显示的一直是繁体 README**：`files` 白名单把四份 README 都打进包，而 npm 在发布目录里 glob `{README,README.*}`、取第一个匹配 `.md` 的文件，实测顺序是逆字典序，`README.zh-TW.md` 因此长期胜出（1.23.0 加入繁中之后就存在，只是没人注意）。三份译文移进 `docs/`（`docs/README.{en,zh-TW,ru}.md`），根目录只剩 `README.md`；语言切换、`docs/` 内部的相对链接与回跳、`CONTRIBUTING` 与 PR 模板里的引用一并改，`files` 白名单与 `docs/README.md` 补上「别把译文放回根目录」的原因。
+- `cordis.patch.yml` 的 relay 段补上 `snippetLimit`：README 与 `DEFAULTS` 一直有这个键（默认 3000，`0` = 不补正文），模板漏了，照模板配置的运维看不到这个隐私开关。
+- 四份 README 的 relay 回包口径补 `429` 并说明节流边界；Windows 节补上注册失败的重试与 `ok:activation-unavailable`。
+- 四份 README 的致谢区改成「外排头像 + 折叠明细」：正文外只留一排 40×40 头像（悬停显示用户名），四十多行具体贡献折进 `<details>`，默认不占屏；`docs/README.md` 里的加人流程同步成「图片 + 头像排 + 折叠表格行」三处。
+
+### 测试
+
+- `smoke/win-toast-test.mjs` 新增注册失败段：失败仍回 200 且带 `detail: "activation-unavailable"`、warning 里有 stderr 原文、冷却窗口内不再 spawn `reg`、窗口过后整轮重试成功并缓存。
+- `smoke/relay-route-test.mjs` 新增节流段：连发 61 次转发，第 61 次回 429 且网关只收到 60 次。
+- `smoke/host-fallback-test.mjs` 新增超长日志段：Goal 落在扫描窗口之外时，重启后的 `turn/end` 照常提醒。
+- `smoke/cordis-host-test.mjs` 新增「嵌套读受守卫」宿主：`uiSession.sessionStatus` 一读就抛 `without inject`，断言 watcher 仍绑上 `pendingInteractions`、`debug().uiSessionSource` 为 `pendingInteractions`、审批照常提醒。
+
+## [1.28.1] — 2026-11-26
+
+文档修正，无行为变化：1.28.0 的致谢表在四份 README 里多了两个空行，新加的两行（[#64](https://github.com/chromoany/dsh-notify-me/pull/64)、[#66](https://github.com/chromoany/dsh-notify-me/issues/66)）因此脱离表格、按普通段落渲染，`|` 分隔符露在正文里。现在两行接回表格，GitHub 与 npm 包页都正常显示。
+
+## [1.28.0] — 2026-11-26
+
+Windows 桌面端的原生通道补齐三处（[#64](https://github.com/chromoany/dsh-notify-me/pull/64) 由 Yan-Jack-jie 提出，[#66](https://github.com/chromoany/dsh-notify-me/issues/66)、[#67](https://github.com/chromoany/dsh-notify-me/issues/67)）：不带按钮的提醒也走宿主、通知图标换成插件自己的、合成音不再被迟到唤醒截断。
+
+### 修复
+
+- **「需要你」与「回复完成」在 Windows 桌面端发不出来**：打包的 DSH 桌面壳没有注册自己的 AppUserModelID，页面 `new Notification()` 交出去的通知在 Windows 上要么被折叠、要么连通知中心都不进——审批之所以正常，是因为它早就改由宿主发原生 Toast。现在这两类无按钮提醒也走同一条宿主路由，正文点击走 `dsh-notify-me://open`，页面每 1.5 秒取回一次动作、抬窗并切会话（最多 60 秒，点过就停）。宿主拒发（`powershell.exe` 缺失、激活器脚本缺失、路由 5xx）时退回页面通道，不再静默丢一条。
+- **通知图标是 DSH 的黑底鲸鱼**：三处通知构造都拿 `location.origin + "/favicon.svg"` 当图标，深色通知上看不清，而插件包内本来就没有图片。现在随包发一张透明底的铃铛（`assets/toast-icon.png`，由宿主以 `/__dsh-notify-me/icon.png` 提供），页面通道用它；原生 Toast 的图标改由 AUMID 注册项的 `IconUri` 指向同一文件——通知平台不读页面的 `icon` 字段。
+- **「回复完成」的第二声被截断**：合成音按墙钟在最后一声后 0.25 秒挂起音频上下文，但页面在后台时 `resume()` 要等设备唤醒才生效；唤醒慢于 0.25 秒、又快于挂起时刻时，`suspend()` 正好切在第二声中间（实测 260 ms 的尾音只剩 113 ms，间隔越久、设备越冷越容易）。现在挂起改按音频时钟，等 `currentTime` 越过末声结束再 `suspend()`；唤醒迟迟不落地时由计时器兜底（约 12 秒后照常挂起，不占着设备）。
+- **「从不关闭」在原生通道不成立**：无按钮提醒按 `persist` 标记随 `scenario="reminder"` 发，跟页面通道一样常驻到点掉或回到页面。
+- **没弹出来却报「已发送」**：页面通道在 `canToast()` 不通过时直接返回，`debug().lastToastReject` 停在 null，`api.test()` 照样回 `sent …`。现在这一步记下拒绝原因（`notifications are not permitted (permission=default)`），控制台接口与 `debug()` 都如实报 `refused=…`；声音与标题标记照旧触发，不受影响。
+
+### 文档
+
+- 四份 README 的渠道表与 Windows 节同步：原生通道覆盖三类提醒、图标来源、`IconUri` 注册、无按钮提醒的轮询时长。
+- `docs/console-config` 三份改准 `winToast: { enabled: false }` 的影响面与注册项。
+- `docs/testing` 三份同步注册命令条数与新增用例。
+
+### 测试
+
+- 新增：无按钮原生 Toast 的 POST 形状、轮询取回 `open` 后停、`persist` 标记、宿主 5xx 回退；通知图标走宿主路由；迟到唤醒下最后一声完整；权限没给时 `api.test()` 报 `refused=` 而不是干说 `sent`。
+- `smoke/win-toast-test.mjs` 补 `IconUri`、`persist`、缺图标与 Windows 10 第八条注册；`smoke/host-route-test.mjs` 补图标路由。
+
+### 致谢
+
+- Yan-Jack-jie（[#64](https://github.com/chromoany/dsh-notify-me/pull/64)）：定位到打包壳没有注册 AUMID，并在真实 Windows 桌面上做了改前 / 改后对照。
+- SummerRay160（[#66](https://github.com/chromoany/dsh-notify-me/issues/66)）：图标与「只有声音、没弹窗」的现场记录。
+- ceh-ylhy（[#67](https://github.com/chromoany/dsh-notify-me/issues/67)）：给出截断的量化复现，以及按音频时钟等待的补丁方向。
+
+## [1.27.3] — 2026-11-26
+
+俄语文档与一处标签命名（[#63](https://github.com/chromoany/dsh-notify-me/pull/63)，作者 aleXela17）：俄语 README 重写为可读版本，并把「回复完成」的智能策略标签改成能读懂的说法。
+
+### 文档
+
+- **俄语 README 重写**：2399 字符的长段拆开，一处断在半句的句子补全，`« »` 里引用的界面名逐个对照 `UI_ru` 修正（例如 `«Нужен ты»` → `«Нужен ответ»`、`«Готово»` → `«Ответ готов»`）。18 个二级 / 9 个三级 / 3 个四级标题的骨架、55 处 issue / PR 引用、版本号与代码块里的命令都没变，24 个页内锚点随标题同步改名，没有断链。
+
+### 变更
+
+- **俄语里「回复完成」的智能策略改名**：`dpSmart` 由 `«Тихо для открытого»` 改为 `«Всё, кроме открытого»`，`donePolicyHint` 同步。该策略本来就是「跳过你正看着的那个对话」，旧标签承诺「安静」又缺名词，夹在 `«Только в фоне»` / `«Всегда»` 之间读着像半句。键集合与 zh / zh-TW / en 三份词典未动。
+
+### 致谢
+
+- 四份 README 的 aleXela17 行补上 #63；AgMahone 行沿用今天早些时候改准的措辞（#7 由 immofon 开、AgMahone 做独立复测）。
+
+## [1.27.2] — 2026-11-26
+
+角标（[#62](https://github.com/chromoany/dsh-notify-me/issues/62)）：宿主会话状态读不到时，测试角标不再停在测试值上，设置页开关也照常刷新。
+
+### 修复
+
+- **测试角标不会停在测试数字上**：四秒后的恢复路径在计数读不到时直接清角标，不再把 3 留在任务栏上。
+- **角标刷新不再拖垮设置页**：`syncDockBadge()` 把宿主异常收在自己内部（记进 `debug().dockBadgeError`，只 warn 一次），`setConfigLocal()` 的调用点再加一层保护，点角标开关或插件总开关后界面照常重绘。
+- **只暴露一半 Badging API 的宿主**（Electron 有 `setAppBadge`、没有 `clearAppBadge`）改走 `setAppBadge(0)`，关掉角标开关后任务栏数字一定会消失。
+
+### 测试
+
+- 新增 `dockBadgeHostFailures()`：`getSnapshot` 抛异常的宿主仍能改开关、错误进 `debug()`、恢复后自动清掉；只有 `setAppBadge` 的宿主用 `0` 清除角标。
+
+## [1.27.1] — 2026-11-26
+
+界面语言是插件没有语言包的语种时，通知与设置页不再回落中文，改为英文。
+
+### 修复
+
+- **未知界面语言回落英文**（[#61](https://github.com/chromoany/dsh-notify-me/issues/61)，作者 aleXela17）：`currentUILang()` 以前只认 `zh*` / `en*` / `ru*`，其它标签一律返回 `null`，`effectiveLang()` 于是给 `zh`——日语、西班牙语、德语、葡萄牙语界面的用户收到中文通知与中文设置页，而插件本来就带英文。现在把「未知标签」与「完全没有信号」分开：未知标签按英文处理（宿主 locale 与 `document.documentElement.lang` 两条来源同一条规则），页面上根本没有语言标签时仍返回 `null`，保持原来的中文默认，老壳子的行为不变。钉死的 `language` 仍然压过识别结果，`zh` / `zh-TW` / `en` / `ru` 四档行为都不变。
+
+### 测试
+
+- `smoke/smoke-test.cjs` 的 `languageModes()`：`ja` 界面在 `auto` 下出英文通知与英文设置页、`documentElement.lang = "de"` 同样按英文、页面上没有任何语言标签时仍是中文默认、钉死的语言仍压过识别结果。
+- 设置页测试的「高级设置」定位改成跟随同一套语言回落，否则未知语言的用例找不到开关。
+
+## [1.27.0] — 2026-11-26
+
+插件现在认识俄语：界面、设置页、通知正文与按钮、页面侧（主世界）的标题、以及三份 README 与两份控制台文档全部接入第五档语言。
+
+### 新增
+
+- **俄语界面与通知文案**（[#59](https://github.com/chromoany/dsh-notify-me/issues/59) / [#60](https://github.com/chromoany/dsh-notify-me/pull/60)，作者 aleXela17）：新增 `UI_ru`（191 个键，与 `UI_zh` / `UI_zhTW` / `UI_en` 一一对应）与 `TXT.ru`（23 个叶子，与另外三份同构），接进 `UI_DICTS`、`ctx.locale.register()`、`currentUILang()` / `effectiveLang()` 的多来源判定与 `langLabel()`；页面侧的 `LANGUAGES` 与 `copyFor()` 跟着扩到五档，审批 Toast 的标题与按钮文案也是俄语。设置页语言下拉框从四档变五档（自动 / 简体中文 / 繁體中文 / English / Русский），`language: "ru"` 在 `normalizeConfig()` 放行，`cordis.patch.yml` 与 `docs/console-config.md` / `.en.md` 的取值枚举同步。
+- **默认行为不变**：`auto` 仍按界面语言、再按文档语言挑选，两边都没有信号时回落简体中文；新增语言档不影响既有的语言记忆与实时切换。
+
+### 文档
+
+- 三份 README（简体 / 英文 / 繁体）的语言档位从四档改成五档，配置注释、`language` 说明、语言选择器与插件自带字典的注记同步；`docs/console-config.md` 与 `.en.md` 的 `language` 枚举补 `ru`。
+- 致谢表新增 aleXela17（[#59](https://github.com/chromoany/dsh-notify-me/issues/59) / [#60](https://github.com/chromoany/dsh-notify-me/pull/60)），头像存 `docs/contributors/aleXela17.png`；按仓库惯例以维护者提交落地，不挂 Co-authored-by。
+
+### 测试
+
+- `smoke/smoke-test.cjs`：新增 ru 用例——auto 下俄语界面选俄语、固定 `ru` 压过英文界面、只靠 `UI_ru` 也能画出俄语设置页；断言四份界面字典键集一致（191 键）与四份通知文案叶子一致（23）。
+- `smoke/page-bridge-test.mjs`：页面侧五档语言与 `ru` 心跳的断言。
+- `npm test` 九套全绿；`npm run pack` 清单仍为 22 个文件。
+
+## [1.26.0] — 2026-11-25
+
+Windows 10 桌面端的审批按钮重新能点了：不再指望系统「没挂 COM 激活器就照 XML 派发协议点击」，改为装一个真实的 COM 激活器接住点击。1.21.3 起那边干脆不发带按钮的 Toast，这条回退在这次收掉。
+
+### 新增
+
+- **Windows 10 桌面端恢复原生审批按钮**（[#58](https://github.com/chromoany/dsh-notify-me/issues/58)，作者 ceh-ylhy）：Windows 10（build < 22000）缺 Windows 11 那条「AUMID 不挂 COM 激活器也照 XML 派发协议激活」的实现（[microsoft-ui-xaml#1939](https://github.com/microsoft/microsoft-ui-xaml/issues/1939) 只落在 18967 之后的预览分支），1.21.3 起插件在那边的路由直接答 `enabled: false` / `reason: "windows-10"`，审批留在页面与浮层里。现在改成装一个真的 COM 激活器：AUMID 的 `CustomActivator` 指向 `{F0C6A9D2-4B7E-4D1A-9C53-8E2B6F7A0D41}`，该 CLSID 的 `LocalServer32` 写 `powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File lib/win-toast-activator.ps1 -ActionDir <动作目录>`，按钮改用 `activationType="background"`。点下去时系统按需拉起脚本（冷启动几十毫秒，不需要开机常驻，10 分钟没有新点击就自己退出），脚本用 `CoRegisterClassObject(REGCLS_MULTIPLEUSE)` 注册 `INotificationActivationCallback`，把 `dsh-notify-me://<参数>` 写进同一个动作目录；后面的认领、token 校验与 `decidePending()` 跟 Windows 11 共用一套，不需要第二份裁决逻辑。不用预编译二进制、不用 midl、不用自建 proxy/stub：系统自带的封送就够。路由的去留也从「build < 22000 一律拒发」改成「两条激活路线」，`reason` 只剩 `disabled` / `helper-missing` 两种。
+
+### 修复
+
+- **#58 正文里那条接口 IID 是错的**：`INotificationActivationCallback` 的正确 IID 是 `53E31837-6600-4A81-9395-75CFFE746F94`，issue 里写的 `53E31837-6600-4A81-9395-75CFF7E24005` 在注册表里根本不存在，照它注册必然跨进程 QI 失败、`Activate()` 永不到达——reporter 那条「必须自建 proxy/stub、必须常驻、会 120 秒超时」的结论就建立在这个错 IID 上。按正确 IID 实测：删掉自建 proxy/stub 注册后点击照样进回调，冷启动 20 毫秒内注册完成。
+- **回调用 .NET 实现时两个字符串要按 `LPWStr` 封送**：不标 `[MarshalAs(UnmanagedType.LPWStr)]` 时 .NET 默认按 BSTR 解释，`appUserModelId` 与 `invokedArgs` 都读成空串——点击明明到了服务器，审批参数却是空的。这是整条链路里最容易卡住的一步，激活器脚本与 smoke 断言都锁住了它。
+
+### 测试
+
+- `smoke/win-toast-test.mjs`：Windows 10 分支从「断言拒绝发送」改成「断言照发」——`enabled: true`、POST 200、payload 带 `comActivation`、七条注册命令（多出指向 `lib/win-toast-activator.ps1` 的 `LocalServer32`）；新增两条断言读激活器脚本，锁住 `LPWStr` 封送注解。
+- 本机 Windows 11 26200 实测全链路：点 Toast 按钮 → 系统冷启动激活器 → `ACTIVATE aumid=… args=…` → 动作目录出现 `dsh-notify-me://approve?token=…`；真实路由（伪造 `osBuild: 19045`）连跑三次，每次都认领到动作并走完 `decidePending()`。
+
+## [1.25.0] — 2026-11-24
+
+审批等不到回答时通知不再自己消失，点通知按钮不再可能弹「在 Microsoft Store 中查找应用」，任务栏 / Dock 图标开始显示还有几个对话在等你。
+
+### 修复
+
+- **Windows 上「等待审批」的 toast 几秒就被收起，`autoDismiss` 设成「从不」也不管用**（[#53](https://github.com/chromoany/dsh-notify-me/issues/53)，作者 HowardXue7790）：审批走原生 toast 时也挂了 `scheduleNativeClose(..., quick)`，12 秒后连通知中心里那条一起 `History.Remove`；而同一份代码的 Service Worker 分支写着「审批故意不自动关闭，等请求结算再收」——两条路行为相反。设置里的「从不」也只压住了插件自己的计时器：XML 里既没有 `scenario` 也没有 `duration`，Windows 仍按普通通知的短时限把它收进操作中心。现在原生审批 toast 不再挂计时器，收尾交给 `decidePending()` 与回前台时的 `withdrawToasts()`；`lib/win-toast.ps1` 对审批加 `scenario="reminder"`——这是 Windows 唯一不会几秒后折进操作中心的形状。reminder 默认循环响铃，所以出声时补 `<audio loop="false"/>`，静音时仍是 `<audio silent="true"/>`。另外三处 `new Notification` / `showNotification` 补上 `requireInteraction: policy === "never"`：Chromium 里没有它，「从不」只是不调 `close()`，系统照样按默认时限收起。
+- **点通知按钮弹出「在 Microsoft Store 中查找应用」**（[#54](https://github.com/chromoany/dsh-notify-me/issues/54)，作者 HowardXue7790）：注册的协议处理器 `notify-handler.vbs` 末尾有一行 `sh.Run "dsh://open", 0, False`，可 `dsh://` 是桌面壳自己的注册，插件不拥有它；壳没注册（别的构建、挪过安装位置、注册表被清）时每次点击都变成商店搜索。这条 launch 在 Windows 上也从来抬不起最小化 / 托盘里的窗口（[#40](https://github.com/chromoany/dsh-notify-me/issues/40) 实测），抬窗早已改走宿主的 focus 路由。现在处理器只把点到的 URL 写进 actions 目录、什么都不启动，页面下一次 GET（审批待决时是 1.5 秒轮询）取走动作并由 `applyWinAction()` 抬窗——不再依赖一个不属于自己的注册。
+
+### 新增
+
+- **任务栏 / Dock 角标显示等待中的对话数**（[#55](https://github.com/chromoany/dsh-notify-me/issues/55)，收编 [#56](https://github.com/chromoany/dsh-notify-me/pull/56)，作者 dsadw）：`navigator.setAppBadge` / `clearAppBadge`，数字是「有 `pendingInteraction` 或 `completionUnread` 的会话数」，读宿主 `sessionStatus` 的同一条快照，与侧栏「等你」标记同一个来源——同一条等待被撤下再重发三次仍是一个对话，按发出去的通知数会给出与列表对不上的数字。正在看的会话不计（它已经在眼前），静音与后台子代理不计（提醒本来就不响），打开会话、答掉等待、静音都会在下一次快照里让数字自己降下去；关掉这一项或插件总开关则清零。平台没有 Badging API 时整条链路静默（`debug().dockBadgeSupported` 写明），设置页的「测试角标」按钮也只在支持时才亮。默认开启，计数只在页面内存里，刷新后由新的快照重新算。
+
+### 测试
+
+- `smoke/smoke-test.cjs` 新增 `dockBadgeChannel()`：boot 先清掉旧角标、两个等待会话画 2、数字没变不重画、屏幕上的会话不算、静音立刻降、关开关清零、总开关关掉也清零、重新打开恢复、`testBadge(4)` 画 4，以及没有 Badging API 的宿主不抛错、`testBadge()` 回 `unsupported`。
+- `smoke/win-toast-test.mjs` 新增断言：只有审批带 `scenario="reminder"`、出声时 `<audio loop="false"/>`、`scenario` 拼进 `<toast>`；生成的 VBS 里不再有 `sh.Run` / `dsh://open`，但仍把点到的 URL 写给页面。
+- `npm test` 除 `smoke/host-route-test.mjs` 外全绿（该套件在本机沙箱里 spawn 被拒，干净 HEAD 上同样失败，与本次改动无关）。
+
+## [1.24.0] — 2026-11-24
+
+同源中继补齐「回复完成」的正文：`0.1.6`+ 宿主上完成提醒只剩会话名，手机收到的推送只有标题。
+
+### 修复
+
+- **同源中继推出去的「回复完成」只有会话名，手机上就是「只有标题」**（收编 [#52](https://github.com/chromoany/dsh-notify-me/pull/52)，作者 sakurakugu）：`0.1.6` 起的宿主把会话文本从 `SessionSnapshot` 里移走了（只剩生命周期与控制状态），页面上的完成提醒于是只剩会话名，`text` 是「标题 + 换行 + 会话名」，推到 WxPusher 这类服务上正文只有会话名（macOS 通道已在 1.23.0 修过，Windows toast 与外部推送没有）。现在中继在渲染模板前用宿主的 `sessionQuery` 倒扫最后一条 `assistant/message`，取其 text block 补成正文，`body` 与 `text` 一起改写。补上来的文本**保留换行**——markdown 的 `##` 标题与 `- ` 列表只有行首还在才看得出结构，所以只压掉三行以上空行与行尾空白，不再像 `lastReplySnippet()` 那样整段压成一行。页面已给出多行正文（旧宿主带摘要）时不覆盖；只有 `event: 'done'` 这样补，「需要你」的正文是页面写的；读不到日志或宿主没有该服务时原样转发，提醒本身照发。收编时补了两处：`relay.snippetLimit: 0` 可以关掉这项补正文；从公网名字进来的请求（隧道或反向代理，`Host` 不是回环也不是监听地址）只转发页面载荷、不读会话日志——载荷里的 `sessionId` 能指向任意会话，路径本身又是能力，补正文等于把会话内容交给能打到这条路的人。
+
+### 新增
+
+- **`relay.snippetLimit`**：补正文时的字符上限，默认 `3000`；`0` 表示不补，非 `0` 时夹在 `100`–`10000` 之间。本地通知栏那条路仍是 80 字（一行正文的展示限制），不受这个键影响。
+
+### 测试
+
+- `smoke/relay-route-test.mjs` 新增两组：完成提醒缺正文时补成会话日志里的最后一条回复并保留换行、`relay.snippetLimit` 的下限与截断、页面已带第二行时不覆盖、`attention` 不动；`relay.snippetLimit: 0` 只转发会话名，以及从公网 `Host` 进来的请求放行但仍不读日志。
+
+## [1.23.0] — 2026-11-23
+
+macOS 的通知不再只有对话名一行字；设置页与通知文案多一档繁體中文；手机上的 Android Chrome 终于也能收到提示。
+
+### 修复
+
+- **macOS 的「回复完成」通知只写了一个对话名**（[#49](https://github.com/chromoany/dsh-notify-me/issues/49)，收编 [#50](https://github.com/chromoany/dsh-notify-me/pull/50)，作者 CheungPuiKwan）：`fireDone()` 在没有片段时把正文写成会话标题（页面 toast 的契约，见 [#20](https://github.com/chromoany/dsh-notify-me/issues/20)），通知中心就把这个标题画成任务标题底下的细字，正文永远是空的。现在对话名走 `content.subtitle`（helper 新增 `--subtitle`），正文留空时由宿主补：`ctx.get("sessionQuery").readSession()` 倒扫最后一条 `assistant/message`，取其中的 text block、压成一行、截 80 字。拆分逻辑放在 `lib/mac-notify.js` 的 `splitNotificationBody()` 而不是 Swift 里，任何平台可测；页面自己抬了 subtitle 就优先用页面的。只在 `kind === "done"` 且正文为空时读日志，读失败或无此服务时正文留空、通知照发——不因为想补一句话把提醒本身搞丢。
+- **Android Chrome 上除审批外的通知一条也发不出来**（[#51](https://github.com/chromoany/dsh-notify-me/issues/51)，作者 wx233Github）：移动端 Chrome 已不允许页面构造 `new Notification()`，抛 `Illegal constructor. Use ServiceWorkerRegistration.showNotification() instead.`；而插件只有「快捷裁决」那条分支走 Service Worker，关掉它连 worker 都不注册，等于毫无退路。现在 `notificationCtorUsable()` 先判断构造器能不能用（UA 带 Android 直接判不能，其余看 `Notification` 是否存在且是函数），不能就改由页面的 Service Worker 发，`isCtorRefusal()` 兜住构造时才抛的同类错误（记住 `ctorBroken`，后续不再试），两条路都失败仍进 `debug().lastToastReject`，不吞错。等待激活不能用 `navigator.serviceWorker.ready`——registration 的 scope 是 bundle 目录（`/plugins/…`），并不控制 `/` 页面，`ready` 永不 resolve；改成等 `installing` / `waiting` 的 `statechange` 到 `activated`，8 秒超时。worker 通知带 `tag` / `renotify` / `data.sessionId`，点一下回对应对话，自动消失照旧按设置走。审批通知仍先走带按钮的桥，构造器回退只接普通提醒，所以手机上「同意 / 拒绝」按钮没丢；关掉快捷裁决也不影响这条退路。注意 Service Worker 只认安全上下文：`https` 或 `http://localhost`，从局域网 IP 打开时只能收到提示音与标题标记，`debug().swState` 与 `debug().lastToastReject` 会写明原因。
+
+### 新增
+
+- **繁體中文**：通知文字、🔔 / ✅ 标题标记与整张设置页都多一档（`language` 取 `zh-TW`）。宿主自己只有简中与英文的语言包，插件不往宿主的语言目录里塞条目（那会让「繁體中文」出现在 DSH 全局语言选择器里、而核心界面并没有对应文案），只在插件内部自带一份 `UI_zhTW` 与 `TXT["zh-TW"]`，由同一个开关决定用哪份。`auto` 跟着界面语言走，`zh-TW` / `zh-HK` / `zh-MO` / `zh-Hant` 都按繁體处理，`zh-CN` 仍是简体；认不出来时回落简体。宿主侧的兜底推送与心跳契约也认 `zh-TW`（`lib/page-bridge.js` 的 `LANGUAGES` 与 `copyFor()`、`pickLanguage()`），页面报了什么就照什么发，不再把繁体用户的兜底提示压回简体。
+- **`README.zh-TW.md`**：简体与英文两份 README 顶部都加了三语切换，繁體版由简体版逐行生成后按台湾用词校过（設定 / 網路 / 檔案 / 核准 / 訊息 / 權杖 / 閘道 / 系統匣…），代码块里的命令与键名保持原样。
+
+### 测试
+
+- 收编 PR 的 `smoke/mac-notify-content-test.mjs`：`splitNotificationBody()` 的各种形状、`lastReplySnippet()` 的跳 tool / 压空白 / 截断、以及路由层的 argv 断言（subtitle 只在有值时传、`--body` 不等于标题、正文截 1000 副标题截 200、`kind !== "done"` 不读日志、读失败仍发）。
+- `smoke/smoke-test.cjs` 新增 `languageModes()`：两条识别来源（宿主 locale 与 `<html lang>`）、四种繁體标签、`zh-CN` 仍简体、没有信息时回落简体、钉死某一档后通知与设置页一起变、三份字典键集完全一致；设置页断言语言下拉是 `auto` / `zh` / `zh-TW` / `en` 四项，选繁體后页面出现「恢復預設設定」。
+- `smoke/smoke-test.cjs` 新增 `androidWorkerFallback()`：Android UA 下 boot 只注册一个 worker、`ctor` 一次都没被调用、worker 收到的参数正确（`tag` 前缀、`renotify`、`silent`、`data.sessionId`、没有 `actions`）；桌面 UA 上构造器抛 `Illegal constructor` 时先试构造、再回落，第二条直接不再试；worker 也拒收时错误进 `debug().lastToastReject`。
+- `smoke/page-bridge-test.mjs` 新增一组：心跳报 `zh-TW` 被接受、未知语言被忽略、`copyFor('zh-TW')` 的核准 / 完成 / 分隔符、`pickLanguage()` 的优先级。
+- `npm test` 九套件通过（新增 `smoke/mac-notify-content-test.mjs`）。
+
+## [1.22.0] — 2026-11-21
+
+Goal 续跑的中间轮次不再冒充「回复完成」；外部推送多一个 Telegram 目标。
+
+### 修复
+
+- **连续 Goal 跑到一半就开始刷「回复完成」**（[#45](https://github.com/chromoany/dsh-notify-me/pull/45)）：Goal 的每一轮在宿主看来都是一个普通 turn——轮次骨架在 `dsh-goal-round-driver` 里，靠 `agent.followup()` 排队，`agent/status` 变 idle（也就是 `turn/end` 之后）立刻排下一轮，中间轮通常连 `goal/change` 都不写（提示词让模型「还有活就留着 active」）。插件的两条投递路径都只看 `turn/end`，于是 6 轮的 Goal 换来 6 条「回复完成」，其中 5 条是假的，夜里连手机一起响。现在判据是「这一刻 Goal 还在跑吗」：宿主侧订阅 `goal/change` 维护每个会话的 phase（静音也记；重启或晚挂载时用 `session.eventAt` 倒扫历史播种），`turn/end` 时 phase 还是 `active` 就直接不发；页面侧读会话列表里的 goal 投影（`projectionsBySession`，宿主推送，没打开的会话也有），`active` 就静默。取不到投影或事件（更老的宿主、没同步到）照旧提醒——宁可多响一声，不能把真提醒吞了；`complete`、`pause`、`block` 之后的那一轮照常提醒。
+- **宿主侧兜底同样受影响**：`lib/host-fallback.js` 的 `turn/end` 原先无条件投递（只有 `reason === "completed"` 有 15 秒节流，对分钟级的轮次没有意义），现在与页面侧同一个判据。
+
+### 新增
+
+- **Telegram 外部推送**（[#46](https://github.com/chromoany/dsh-notify-me/pull/46)）：新增 `telegram` 目标类型，填 `@BotFather` 给的机器人令牌与聊天 ID（数字，或公开频道的 `@用户名`）。令牌本身就是端点（`https://api.telegram.org/bot<token>/sendMessage`），所以格式不对的目标会被直接剪掉，不会替用户把 token 送到别处；令牌输入框是 `password` 型，失败文案固定成「网络错误」，不带 URL。请求用表单编码（CORS-safelisted，页面拿不到回执时降级成 no-cors 也能原样送出），单条按码点截到 4096 字符再补省略号（不会切坏代理对）；回执按 `ok` 判：`true` 成功，`false` 按 `error_code` 记失败（`429` 与 `5xx` 可重试），`ok` 缺失或不是布尔值记「已送出但不可确认」。实测 `api.telegram.org` 回 `Access-Control-Allow-Origin: *`，页面能直接读到回执。
+
+### 测试
+
+- `smoke/smoke-test.cjs` 新增 `goalRoundsSilent()`：goal 投影 `active` 时两轮 `turn/end` 一条不报，`complete` 后恰好报一条，没有投影的老宿主仍然报（fail-open）。
+- `smoke/host-fallback-test.mjs` 新增第 18 组：`goal/change` 建出 active 后两轮 `turn/end` 不投递、`complete` 后投递、`pause` 后投递；再起一次宿主，只靠 `session.eventAt` 回扫出的种子也要静默，随后的 `block` 能覆盖掉种子。
+- `smoke/smoke-test.cjs` 外部推送部分补 Telegram：URL 恰为 `…/bot<token>/sendMessage`、`Content-Type` 是 `application/x-www-form-urlencoded`、`chat_id` / `text` 落位；`ok:false` + `error_code:400` 记失败且状态与失败记录里都不出现 token；`429` / `502` 按退避重试到三次；HTML 正文与 `ok:"yes"` 记不可确认；抛出的 `TypeError` 里虽然带完整 URL，落盘文案仍是 `failed (network error)`；`chatId: 42` 被接受并字符串化，半配置目标被剪掉，5000 字符模板发出时恰好 4096 字符且末位是省略号。设置页断言 Telegram 的令牌输入框是 `password` 型、聊天 ID 回填正确、每个目标各一个开关。
+- `npm test` 八套件通过（`smoke-test.cjs` / `host-route-test.mjs` / `page-bridge-test.mjs` / `host-fallback-test.mjs` / `relay-route-test.mjs` / `cordis-host-test.mjs` / `mac-notify-test.mjs` / `win-toast-test.mjs`）。
+
+## [1.21.6] — 2026-11-19
+
+修掉「装好了、开关开着、什么都不发生」的静默失效：客户端条目不再把别的插件包当硬依赖；兼容性记录顺带补到 DSH `0.2.2-rc.5`。
+
+### 修复
+
+- **客户端条目可能永远不 apply，而且一声不响**（[#44](https://github.com/chromoany/dsh-notify-me/issues/44)）：`package.json` 的 `dsh.client.inject` 列着 `dsh-client-ui-session` / `dsh-client-locale` / `dsh-client-ui-conversation`。加载器把这个列表读成「先让这些整包到达，再跑我这一条」，任一目标在该宿主上到不了，条目就停在 pending——页面不报错、控制台里没有 `window.__dshNotifyMe`、设置里也没有「通知提醒」。报障环境是 DSH Desktop `0.2.2-rc.3` + 1.21.4：插件页可见、开关为开、宿主路由 `/__dsh-notify-me/focus-window` 回 401 而不是 404（宿主半身确实挂上了），把 inject 减到只剩 locale 立刻恢复，改回三个又立刻失效。现在该字段是空数组：本包真正需要的只有运行时那句 `inject = ["sessions", "locale", "slots"]`，`uiSession` / `uiWorkspace` 本来就是 `ctx.get()` 惰性取的，少一个服务只降级，不连累整个条目。
+
+### 兼容性
+
+- **`0.2.2-rc.4` / `0.2.2-rc.5` 实测通过**：两版启动载荷都是 76 个条目（与 `0.2.2-rc.3` 同一形状），`dsh-notify-me` 都在 index 65、三个注入目标（`client-ui-session` 18 / `client-locale` 13 / `client-ui-conversation` 30）排在它之前；`/plugins/??dsh-notify-me/client.js&rev=…` 用条目自己的 `rev` 取回 200 / 282,966 B，即 1.21.5 的 `lib/client.js` 加宿主 70 B 的 sourceMappingURL 注释。无头 Edge 经 CDP 载入带 `?token=` 的真实页面后 `apply` 正常执行：`window.__dshNotifyMe` 是对象，`debug()` 报 `version: 1.21.5`、`uiSession: bound`，控制台零报错。
+- **宿主 API 面没有变化**：把两版的 76 个客户端 bundle 全下载后按字符串核对，`sessionStatus`、`retainedBy`、`completionUnread`、`pendingInteraction`、`settings.section`、三个会话行槽位（`sidebar.workspaces.session.row.action`、`sidebar.session.row.leading`、`sidebar.workspaces.session.menu.item`）、`uiWorkspace.openSession` 与审批契约 `allowed-once` 十项全在。上游 release notes 里 rc.4 是两项 bugfix（异常模型响应处理、桌面端 LiveShare 分享）、rc.5 是 DeepSeek 模型改走服务端搜索，都没有动客户端插件 API。
+- `dsh.compatibility.dshReleases` 补两版；README 中英的徽章与实测范围句、`docs/compatibility.md` / `.en.md` 的版本清单、代际表与逐版验证段同步。
+
+### 测试
+
+- `smoke/smoke-test.cjs` 新增清单断言：`package.json` 的 `dsh.client.inject` 必须保持空数组，运行时的 `var inject = ["sessions", "locale", "slots"];` 必须原样保留——#44 的复盘就是这个字段一旦被当成「依赖三个 ui 包」，整个条目会静默不加载。
+- 改空注入后在 rc.5 隔离宿主上复测：启动载荷仍是 76 个条目、`dsh-notify-me` 仍在 index 65（`inject: []`），无头 Edge 载入真实页面后 `window.__dshNotifyMe.debug()` 报 `version: 1.21.6`、`uiSession: bound`、`hostEnv: web`，即 `apply` 照常执行。
+- `npm test` 八套件在 rc.5 自带的 cordis 4.1.0 上通过（`DSH_CORDIS_PATH` 指到 `@deepseek-ai/cordis/lib/index.js`，给目录会报 `ERR_UNSUPPORTED_DIR_IMPORT`）；日志含 `watcher bound OK to sessionStatus`、`current-session derivation OK (retainedBy.mainView)`、`toast click navigated via uiWorkspace.openSession OK`、`quick decision via decide() OK: ["allowed-once"]`。
+- 隔离验证环境：隔离 `DSH_HOME` 里装 launcher、profile 用 junction 挂本仓库，`dsh web --profile compat --no-open` 起宿主；rc.4 与 rc.5 各跑一轮。
+
+## [1.21.5] — 2026-11-19
+
+页面不再长期占着音频输出设备：提醒音关着时根本不建 AudioContext，开着时也是用前唤醒、响完睡回。
+
+### 修复
+
+- **关掉「提醒音」后页面仍然占着一个输出设备**（[#43](https://github.com/chromoany/dsh-notify-me/pull/43)）：AudioContext 在页面第一次点击 / 按键时就被创建，之后一直是 `running`。Firefox 对每个 running 的 AudioContext 都持有一个输出设备——哪怕一声都没出过——于是蓝牙耳机这类 sink 永远到不了 idle：`pw-cli i <sink>` 一直报 `running`，`wpctl status` 里那路来自 Firefox 的 playback stream 标着 `[active]`，把流销毁掉几秒内就转 idle。现在 `unlockAudio()` 第一句就是 `if (!config.sound) return;`，静音时连 context 都不建，设置页把开关打开时再补一次解锁。
+- **上下文只在出声前后醒着**：新增 `suspendAfterCue()`，`tone()` 排完这一声（末个振荡器 `osc.stop()` 之后再留 0.25 秒尾巴）、`playCustomSound()` 起播 250 ms 后各挂一次 `suspend()`；`cueEndTimer` 只留一个待执行的定时器，后到的提醒把它往后推而不是叠一堆定时器。「点过一次就有 context」不再等于「设备一直被占着」。
+- **解锁后没有声可出时立刻睡回去**：「提醒音」默认是开的，第一次点击就会把 context 唤醒成 `running`；以前它会一直亮到第一条提醒，后台挂一天的页面就占一天的设备。现在 `unlockAudio()` 末尾在没有待执行定时器时挂 `suspendAfterCue(0)`，同一 tick 里真有提醒则被 `tone()` 重新计时，不会把这一声截断。
+- **还没拿到激活就来的提醒不再堆积**：`resume()` 要等用户手势，之前会在暂停的 context 上照排振荡器，攒到第一次点击时一起爆出来。现在一条提醒整体交给 `withAudio(build)`：已确认能播就同步排；否则等唤醒落地再排，被拒就整条丢掉。`wakeAudio()` 让同一 tick 里的 `unlockAudio()` 与提醒共用同一次 `resume()`，避免第二个调用方看到 `state` 已被乐观改成 `running` 就抢先排单。
+
+### 测试
+
+- `smoke/smoke-test.cjs`：新增一段静态断言——静音门必须在 `new AC()` 之前、`tone()` 里的 `suspendAfterCue()` 必须在 `osc.stop()` 之后、设置行必须还是「先 `patch` 再解锁」；另加 `audioSleepWake()` 三个用例：被拒绝的唤醒丢掉整条提醒、答应的唤醒在 promise 落地后排出那一对、已经醒过又被睡下的 context 直接同步排。`FakeAudioContext` 补上 `suspend()` 与 `suspends` 计数。
+- `npm test` 八套件通过（`smoke-test.cjs` / `host-route-test.mjs` / `page-bridge-test.mjs` / `host-fallback-test.mjs` / `relay-route-test.mjs` / `cordis-host-test.mjs` / `mac-notify-test.mjs` / `win-toast-test.mjs`）。
+
+## [1.21.4] — 2026-11-17
+
+桌面端抬窗失败时，窗口不再越抬越沉：兜底从「最小化 + 还原」换成一次不抢焦点的置顶脉冲。
+
+### 修复
+
+- **点通知后窗口恢复但没在前台，还被越推越低**（[#42](https://github.com/chromoany/dsh-notify-me/issues/42)）：1.14.0 起的抬窗顺序里，`SW_RESTORE` 与 ALT 抖动 + `SetForegroundWindow` 都过不了前台锁时，最后退到 `SW_MINIMIZE` + `SW_RESTORE`。这一对在「激活被允许」时确实把窗口带到最前，可恰恰在它被当作兜底的那种情况下——激活被拒——`SW_RESTORE` 只负责把窗口「显示」出来，Windows 随后按窗口记住的 z-order 位置放回：被压在底下时就还是底下。报告人在 Win10 19045 上采到的 z-order 从 2 掉到 11 / 13 / 15，其中 10.656 → 11.436 那一下（约 0.78 秒）正好对得上这一步（step 3 的 170 ms 等待 + step 4 的 70 + 60 ms 睡眠 + 280 ms 轮询）；再往后的下沉是别的窗口在前台活动时浮上来，不是脚本在重试——每次调用只顺序走一遍，宿主对 400 ms 内的重复请求还会合并，不存在「重试循环」。现在 step 4 改成**置顶脉冲**：`SetWindowPos(HWND_TOPMOST)` 亮 120 ms，再 `HWND_NOTOPMOST` 落回普通层；两个调用都带 `SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_SHOWWINDOW`，键鼠焦点留在原处，窗口停在普通层最上面。同时删掉 `SW_MINIMIZE`，脚本里不再有任何最小化路径。
+- **跨进程的普通层抬窗本来就是个空操作**：`HWND_TOP` 那版在 Win11 26200 上实测——跨进程 `SetWindowPos(HWND_TOP, SWP_NOACTIVATE)` 返回 `True`、全局 z-order 一位没动，`BringWindowToTop` 同样无效；换成 `HWND_TOPMOST` 立刻到第 0 位，120 ms 后 `HWND_NOTOPMOST` 仍留在第 0 位、前台窗口没变。旧注释里「前台锁只拒激活、不拒 z-order 改变」这句对普通层并不成立，只有置顶层能穿过去，所以兜底必须走脉冲而不是一句 `HWND_TOP`。
+
+### 测试
+
+- `smoke/smoke-test.cjs`：新增一段静态断言——`lib/focus-window.ps1` 必须保持纯 ASCII（Windows PowerShell 5.1 安全）、不得再出现 `SW_MINIMIZE`、且 `SetWindowPos(..., HWND_TOPMOST, ...)` 必须排在 `SetWindowPos(..., HWND_NOTOPMOST, ...)` 之前，防止这条兜底被改回去。
+- 真机（Windows 11 26200，`powershell.exe` 5.1）：`focus-window.ps1` 端到端在普通窗口上仍是 `FOCUSED=1`、退出码 0；同一轮里对「属于另一个进程、被最大化窗口完全盖住」的目标窗口做 120 ms 置顶脉冲，全局 z-order 从第 2 位到第 0 位、前台窗口保持不变、窗口保持可见。
+
+## [1.21.3] — 2026-11-16
+
+Windows 10 上不再发带按钮的原生审批 Toast：那里的系统通知派发不了协议激活，按钮只会把通知收掉。
+
+### 修复
+
+- **Windows 10 的审批 Toast 按钮按了没反应**（[#41](https://github.com/chromoany/dsh-notify-me/issues/41)）：1.21.2 把 Toast 挪到插件自己的 AUMID 下，解决了「借用 DSH 的 AUMID、点击被它的 COM 激活器截走」；但报告人在 Windows 10 Pro 22H2（19045.6466）上复测，通知抬头已经是「DSH Notify Me」、按钮依旧只 dismiss、动作目录 40 ms 轮询 15 分钟一个文件都没有。四组对照实验把这层钉死：① 协议处理器换成先写日志再转发的 VBS，点按钮日志一行都没有；② `Start-Process 'dsh-notify-me://approve?token=TEST'` 立刻写日志、动作文件落盘（协议、注册表、wscript、处理器全都正常）；③ 补一个带 `System.AppUserModel.ID = dsh-notify-me` 的开始菜单快捷方式（IPropertyStore 回读确认），仍 0 派发；④ 再删掉 `CustomActivator` 与空 CLSID 存根、只留 `DisplayName` + 快捷方式，仍 0 派发。根因是 Windows 10 没有 Windows 11 那条「未打包应用不实现 COM 激活器时，按 XML 把 `activationType="protocol"` 的点击派发出去」的实现：同一份官方文档承诺的这条替代路线，实际修复只落在 build 18967 之后的预览分支，没进 19041 / 19045 的服务分支（[microsoft-ui-xaml#1939](https://github.com/microsoft/microsoft-ui-xaml/issues/1939)，帖中原文：修复在 build 18967，赶不上 18363 的更新）。正文点击走的也是同一条协议激活，同样不会派发——这也解释了 1.21.0 之前「点正文不抬窗」在 Win10 上一并失灵。现在按系统 build 分流：`< 22000` 时路由直接报 `enabled: false`、`reason: "windows-10"`，不发原生 Toast、不写注册表、也不取动作，页面回到自己那条不带按钮的通知，审批仍在页面或浮层里裁决；`debug().winNative.last` 会显示 `off:windows-10`。构造不出 build 号的非常规环境保持原行为（照发）。
+- **设置页的说明文案跟着分流**：中英两条 `quickActionsHint` 改成「Windows 11 由宿主发带按钮的原生通知；Windows 10 的系统通知无法派发按钮点击」。
+
+### 测试
+
+- `smoke/win-toast-test.mjs`：新增 Windows 10 用例（`osBuild: 19045`）——路由仍只注册一条、`GET` 回 `ok: true` / `enabled: false` / `reason: "windows-10"` 且 `actions` 为空、`POST` 回 `501` 同一个 reason，并断言这一路既不写注册表也不 spawn PowerShell；`mount()` 默认注入 `osBuild: 26200`，Windows 11 的既有用例不受影响。
+
+## [1.21.2] — 2026-11-16
+
+Windows 原生审批通知的「同意 / 拒绝」按钮现在真会把决定送回页面，而不是只把通知收掉。
+
+### 修复
+
+- **Windows 审批 Toast 的按钮点了只 dismiss、没有决定**（[#41](https://github.com/chromoany/dsh-notify-me/issues/41)）：Toast 原来借用 DSH 桌面壳的 AUMID（`electron.app.DeepSeek Harness`），而这个 AUMID 在注册表里挂着一个 COM Toast 激活器（`HKCU\Software\Classes\CLSID\{…}\LocalServer32` 指向 DSH 主程序）。Windows 对这种 AUMID 一律把激活交给那个 COM 服务——正文点击和按钮都一样——Toast XML 里的 `activationType="protocol"` 根本不参与派发；DSH 那一侧没有对应的 Notification 对象，按 Electron 自己的处理（[electron/electron#51330](https://github.com/electron/electron/pull/51330)）把动作参数丢掉。于是协议处理器一次都没跑过：通知被 dismiss，动作目录里没有文件，`approval/decided` 也不会出现。现在 Toast 改发到插件自己的 AUMID `dsh-notify-me`：首次发送前写 `HKCU\Software\Classes\AppUserModelId\dsh-notify-me`（`DisplayName` 是通知抬头，`CustomActivator` 指一个 CLSID），CLSID 只建一个空的存根、不注册 `LocalServer32`——微软文档里「不实现 COM 激活器」的替代路线，代价是 Toast 上的输入框与 in-process 激活不可用，这两样本插件都没用。当前用户级注册，不需要管理员权限；旧版借 DSH AUMID 发出去的 Toast 留在操作中心没有影响，token 本来就是单次且 3 分钟过期。真机验证（Windows 11 26200 / DSH 0.2.2-rc.3）：按本改动注册自有 AUMID 与空存根后，用真实的 `lib/win-toast.ps1` 发一条审批通知，点「同意」，协议处理器收到的就是 `dsh-notify-me://approve/?token=<那条通知的 approveToken>`（Windows 会在无路径的 URI 里补一个 `/`，解析已按这个形式处理）；正文点击同样会派发。
+- **在页面里答复后原生 Toast 仍留在操作中心**：`decidePending()` 原来只关 Service Worker 那条通知，不管原生 Toast，于是操作中心里会留一条按钮已失效（token 已被消费）的通知。现在不是从 Toast 上点下来的答复，会按 tag 把原生 Toast 一起撤回。
+
+### 测试
+
+- `smoke/win-toast-test.mjs`：HKCU 注册命令从 3 条扩到 6 条（协议 3 条 + AUMID 的 `DisplayName` / `CustomActivator` + 空 CLSID 存根），断言默认 AUMID 是插件自己的、不是 DSH 的，且不带按钮的 Toast 也会先注册身份；另加一条归一化用例——Windows 会把无路径的 URI 改写成 `dsh-notify-me://approve/?token=…` 再交给处理器，这个形式同样要解析成决定。
+
+## [1.21.1] — 2026-11-16
+
+宿主 HTTP 路由补齐 DSH 的访问准入：浏览器里打开的网页不能再借着对本机回环的访问直接调用插件的路由。
+
+### 修复
+
+- **宿主 HTTP 路由缺少 DSH 的 Host / Origin 准入**：focus、macOS 通知、Windows Toast、页面桥接、host-fallback 健康探针、同源中继这六条 `webServer.register` 路由原来只由插件自己的 `gateRequest` 把守；DSH 对这张路由表之外的路由不做围栏，所以浏览器里打开的网页可以按地址调用它们。现在每条 handler 都先调宿主的 `connection.requestRejection(req)`（DSH 自己的路由同款：Host / Origin 围栏 + 浏览器登录态），401 / 403 原样回（`reason` 为 `unauthenticated` / `untrusted`），放行后再过原有 `gateRequest`；宿主不提供 `connection` 服务（旧版 DSH、纯 Node、离线测试）时退回原逻辑，行为不变。这一层收在 `lib/page-bridge.js` 新增的 `guardRequest()` 里，六条路由共用。
+
+### 测试
+
+- `smoke/host-route-test.mjs`：新增 admission 用例——假 `connection` 返回 403 → `untrusted`、返回 401 → `unauthenticated`、放行后仍被插件自己的 `Host` 闸门拒绝，并断言每个请求都先问 `requestRejection`。
+- `smoke/win-toast-test.mjs`：新增 3g 用例——带 deny 头 → 401 `unauthenticated`、正常 `GET` 仍 200、非回环 peer 仍 403 `bad-remote`（admission 之后插件闸门继续生效）。
+
+## [1.21.0] — 2026-11-16
+
+点桌面通知的正文现在真能把 DSH 从最小化和托盘里拉回来；macOS 在 DSH 已经处于前台时点原生通知也会立即切到对应会话。
+
+### 修复
+
+- **Windows 原生审批 Toast 点正文不提窗**（[#40](https://github.com/chromoany/dsh-notify-me/issues/40)）：正文点击原来回的是 `dsh://open` 深链——Windows 上这条深链既拉不起最小化窗口，更拉不起 `SW_HIDE` 到托盘的窗口（1.14.0 就因此把整条深链删掉，1.19.0 的原生 Toast 又把它请回来）。现在正文点击统一回 `dsh-notify-me://open`（有会话时带 `?session=`），协议处理器写动作文件后照旧尝试激活；页面侧 `applyWinAction()` 收到 `open` 先 POST 宿主 focus 路由抬窗、再切会话，无会话的正文点击也保留为一次纯抬窗（`lib/win-toast.js` 不再把无 session 的 open 丢掉）。`lib/focus-window.ps1` 同时不再过滤 `IsWindowVisible=false` 的 DSH 主窗：托盘隐藏的 `Chrome_WidgetWin_1` 先 `ShowWindow(SW_SHOW)` 再走原有的 Alt / foreground 步骤，优先隐藏主窗而不是同进程的可见辅助窗口，DETAIL 记 `step 0` 与 `tray-hidden`。
+- **macOS 原生通知在 DSH 已在前台时点击不切会话**（[#38](https://github.com/chromoany/dsh-notify-me/pull/38)，TianqiCai）：助手的点击文件只在页面重新获得焦点时被读取，而 DSH 本来就处于前台时 `dsh://open` 不会产生新的激活，页面收不到 `focus`，文件就留在临时目录里，直到你下次切走再回来才补跳一次。macOS 通道现在会在通知挂出后、页面处于前台时每秒探测一次宿主（最多 120 秒），点击后 1 秒内完成切换，读到点击即停；窗口不在前台时不轮询，仍由 `focus` 事件处理。Windows 端的 `startWinPoll` 一直有同样的处理，这次补齐 macOS 的缺口。
+- **Windows 审批轮询不随插件销毁停止**：`startWinPoll` 的 1.5 秒 interval 原来只在待审批动作消失后自行结束，插件卸载时仍会跑满 180 秒。现在补了 `stopWinPoll()`，并和 macOS 轮询一起挂到插件卸载清理里。
+
+### 测试
+
+- `smoke/win-toast-test.mjs` 新增静态断言：`win-toast.ps1` 正文不得再出现 `launch="dsh://open"`，必须出现 `launch="dsh-notify-me://open"`；新增 `dsh-notify-me://open`（无 session）解析为 `{ action: 'open', sessionId: '' }` 的用例，钉住「无会话正文点击仍是一次抬窗请求」。
+- `smoke/smoke-test.cjs` 新增两条用例：`winNativeToastClick()` 在 Windows 桌面壳里发一条原生审批 Toast，塞回 `open` 动作后断言页面只 POST 一次 focus 路由才切到被提醒的会话（`raiseLast === 'focused'`），无 session 的 `open` 只抬窗不切；`macNativeClickPoll()`（来自 [#38](https://github.com/chromoany/dsh-notify-me/pull/38)）模拟 macOS 前台点击，只靠 1 秒轮询切到目标会话并断言点击后轮询停止。
+
+### 文档
+
+- README 中英同步：抬窗候选不再要求窗口可见，托盘隐藏窗口先 `SW_SHOW`；Windows 原生 Toast 的正文点击改为自家协议 + 页面轮询抬窗；「已知限制」里移除托盘隐藏（`SW_HIDE`）这一条，并按实测更新 Windows 仍可能抬不起的场合。
+- `docs/listing.md` 版本号升到 1.21.0。
+
+## [1.20.1] — 2026-11-13
+
+Windows 中文用户名下点审批通知的「同意 / 拒绝」不再弹脚本错误：协议处理器改成纯 ASCII + UTF-16LE BOM 落盘。
+
+### 修复
+
+- **非 ASCII 用户名下点通知按钮必弹 800A004C**（[#36](https://github.com/chromoany/dsh-notify-me/issues/36)）：`notify-handler.vbs` 原来按 UTF-8 无 BOM 写入，且把 `C:\Users\<用户名>\AppData\Local\dsh-notify-me\actions` 整个绝对路径烘进脚本。WSH 用系统 ANSI 代码页（中文是 CP936）解码这种文件，中文用户名被按双字节拆开、路径里的反斜杠被吃掉，第 8 行 `FolderExists` 找不到目录，于是每次点按钮都弹 Windows Script Host 错误框，动作写不进 actions 目录，DSH 也不会被唤回。现在脚本里只写 `sh.ExpandEnvironmentStrings("%LOCALAPPDATA%") & "\dsh-notify-me\actions"`，点击时才解析路径，脚本正文保持纯 ASCII；文件本身同时改成 UTF-16LE + BOM 写入，将来真有非 ASCII 进脚本也不会被按 ANSI 解码。
+
+### 测试
+
+- `smoke/win-toast-test.mjs` 原来用 UTF-8 回读脚本并断言包含临时目录路径，恰好把编码问题盖住；现在断言脚本带 UTF-16LE BOM、正文纯 ASCII、含 `ExpandEnvironmentStrings` 表达式、不烘入任何 profile 路径。测试把 `LOCALAPPDATA` 指向临时目录，走的是生产分支。
+
+## [1.20.0] — 2026-11-12
+
+同源中继可以按网关自己的字段形状发请求体了：`relay.bodyTemplate` 写一段 JSON 模板，宿主渲染后转发；模板配错在宿主启动时就拦下，不会让每条提醒都回 500。
+
+### 新增
+
+- **同源中继支持自定义 JSON 请求体模板**（配置键 `relay.bodyTemplate`，[#34](https://github.com/chromoany/dsh-notify-me/pull/34)，原提案 sakurakugu）：网关不接受 Apprise 的 `{title, body, type}` 形状时（自有推送服务、MagicPush 风格的 REST API 等），写一段 JSON 模板，宿主用事件字段渲染后转发。占位符为 `{{title}}` `{{body}}` `{{text}}` `{{event}}` `{{time}}` `{{session}}` `{{source}}` `{{version}}`，其中 `{{session}}` 取载荷的 `sessionId`，占位符要写在 JSON 字符串里；代入值先按 JSON 字符串转义，所以标题里的引号、换行不会把模板弄坏。不配置这个键时行为与 1.19.0 完全一致。
+- **模板在宿主启动时校验**：渲染结果不是 JSON 对象、或模板超过 16 KiB（UTF-8 字节），中继整条不挂载，日志留一行 warning 写明原因，状态回包与设置页也显示中继未启用——配错一次就能发现，而不是每条提醒都回 500。
+- **渲染后的请求体另有 256 KiB 上限**：模板可以重复占位符把 64 KiB 的载荷放大，所以渲染结果超过上限时回 `500 {reason:'rendered-body-too-large'}` 且不发送；运行期的 `invalid-body-template` / `template-too-large` 作为配置漂移的兜底保留。
+
+### 测试
+
+- `smoke/relay-route-test.mjs` 新增：模板字段渲染、标题引号与换行的 JSON 转义、凭据仍由宿主提供、模板请求体不添加 Apprise 的 `type`、坏模板启动即不注册（warning 写明原因）、超大模板同样拦下、重复占位符放大超过上限时回 500 且不发送。
+
+### 文档
+
+- README 中英补 `relay.bodyTemplate` 的配置示例、占位符与转义规则、启动校验与两级体积上限；POST 契约与回包口径同步。
+- `cordis.patch.yml` 的 relay 段补 `bodyTemplate` 行；致谢补 [#34](https://github.com/chromoany/dsh-notify-me/pull/34)（sakurakugu）；版本升到 1.20.0。
+
+## [1.19.0] — 2026-11-09
+
+「回到页面也保留提醒」把 1.17.0 的收起动作交还给你；Windows 桌面端的审批通知终于带上真的「同意 / 拒绝」按钮，macOS 桌面端的系统通知改由宿主助手发出。同时收编 [#27](https://github.com/chromoany/dsh-notify-me/issues/27) / [#28](https://github.com/chromoany/dsh-notify-me/pull/28) / [#29](https://github.com/chromoany/dsh-notify-me/issues/29) / [#30](https://github.com/chromoany/dsh-notify-me/pull/30) / [#31](https://github.com/chromoany/dsh-notify-me/issues/31) / [#32](https://github.com/chromoany/dsh-notify-me/pull/32) / [#33](https://github.com/chromoany/dsh-notify-me/issues/33)：把「转发外部通知」总开关接到宿主兜底上，并修掉 macOS 原生通道的几个边界。
+
+### 新增
+
+- **回到页面也保留提醒**（配置键 `keepOnReturn`，默认关；[#27](https://github.com/chromoany/dsh-notify-me/issues/27) / [#28](https://github.com/chromoany/dsh-notify-me/pull/28)）：1.17.0 起只要回到 DSH 页面，残留通知一律收起。系统通知样式设成「持续」时，这正好把你要留着的提醒收走——现在打开这个开关，离开时收到的通知在你回到页面后不再被收起，留到你点掉或点「关闭」。它只管「回到页面收起残留通知」这一条；三种「自动消失」仍只管定时关闭。
+- **一键「前台也提醒」**（[#27](https://github.com/chromoany/dsh-notify-me/issues/27) 第 2 点）：设置页「什么时候提醒」卡片顶部新增这一行，一次把「窗口在前台时也提醒『需要你』」打开、「当前对话不弹通知」关掉、「回复完成」设为「总是提醒」——等价于下面三项都调成前台可见。关掉它恢复默认的「只在后台提醒」。它不新增存储键，只是那三项的派生视图，三者任一被单独改动，这一行会跟着变。
+- **Windows 桌面端审批通知带「同意 / 拒绝」按钮**（[#33](https://github.com/chromoany/dsh-notify-me/issues/33)）：Electron 的渲染进程把 `Notification` 的 `actions` 数组整个丢掉（`platform_notification_service.cc` 只抄 title/body/tag/icon/silent/has_reply/timeout_type），桌面端 `dsh-app://` 又注册不了 Service Worker——按钮因此从来没在 Windows 桌面出现过。现在审批提醒改由宿主发原生 Toast：`lib/index.js` 起 `lib/win-toast.ps1`（WinRT `ToastNotificationManager`，AUMID `electron.app.DeepSeek Harness`），按钮用 `activationType="protocol"` 指向 `dsh-notify-me://approve?token=…` / reject，点击后宿主把动作交回页面，仍走页面里同一个 `decidePending()`——「同意」就是「允许一次」，不多放行任何东西。首次使用时在 `HKCU\Software\Classes\dsh-notify-me` 注册协议处理器（一个把动作写入文件再打开 `dsh://open` 的 VBS）；token 单次、3 分钟有效，动作文件取走即删。不需要编译、不需要管理员权限；关掉它：profile patch 层 `winToast: { enabled: false }`。
+- **macOS 桌面端系统通知**（[#31](https://github.com/chromoany/dsh-notify-me/issues/31) / [#32](https://github.com/chromoany/dsh-notify-me/pull/32)，原提案 xty13114150041）：页面里的 `new Notification()` 在 `dsh-app://app` 上进不了通知中心。新增 `lib/mac-notify.js` + `macos/DSHNotify.swift`（`macos/build.sh` 编译），宿主用 `UNUserNotificationCenter` 发通知；点通知把会话 id 写回临时文件并打开 `dsh://open`，页面重新获得焦点时取走并切到对应对话，`autoFocus` 关掉时只抬窗。`macNotify: { enabled, appPath }`，路由与助手都就绪时才生效；提示音仍由页面合成，「系统通知音」模式交给 macOS。
+
+### 修复
+
+- **总开关现在也管页面关闭后的宿主兜底**：宿主侧兜底（`hostFallback`）推送时只问了「有没有页面持有租约」，从不知道页面里那个总开关，心跳也刻意没带它。于是把「转发外部通知」关掉、再关掉标签页，宿主照样把「回复完成 / 审批请求」推到你的网关——正是刚被关掉的那条外部通知。现在心跳与 pagehide 释放都会带上 `external: {enabled, attention, done}`，宿主侧兜底照它决定推不推：总开关关了就两条都不推，「转发「需要你」」关了只留回复完成，「转发「回复完成」」关了只留审批。被开关压下的审批不占去重 id，开关再打开时同一审批仍会补上；被压下的 `turn/end` 也不吃掉那 15 秒节流窗口。
+- **开关一改就立刻告诉宿主**：与静音列表同一条路径——改完马上补一次心跳，而不是等下一次间隔（最长 20 秒）。关掉开关、紧接着关标签页，不会再有那一段「宿主还按旧答案推送」的窗口。
+- **半截的开关汇报按「没说过」处理**：`external` 只有三个字段全是布尔才被采纳；缺字段、写错类型都保留上一次的答案，绝不会因为读到 `enabled` 缺失就当成关闭，把运维明确打开的兜底悄悄静音。页面从没报过开关时（宿主刚起来、页面还没打开）兜底照旧按 `hostFallback.enabled` 推，不会被静音。
+- **macOS 原生通道不再漏掉启动时的等待**：探测是异步的，而宿主起来时积压的等待可能在探测回包前就被绑定并计为「已提醒」——那一条用页面通知发不出去（macOS 桌面端本来就收不到），此后再也不会补发。现在探测完成前到达的提醒先排队，探测回包后统一重放；期间已被答掉的审批直接丢弃，不再补一条幽灵通知。探测同时加了「页面必须真的在桌面壳里」这一道门（`isDesktopShell()`），浏览器经隧道连到 macOS 宿主时不会再把提醒送进宿主机器。
+- **原生通知也参与收起与自动消失**：macOS 通知中心里的那条原来不归 `trackToast()` 记账，回到页面收不掉，「总是关闭 / 从不关闭」也管不到它。助手新增 `--id` / `--remove` 两个参数（按请求 identifier 撤回），页面侧把原生通知按 tag 记账并交给同一套定时器与 `withdrawToasts()`——回到页面（或打开 `keepOnReturn` 时保留）、到点关闭，与构造器通知一致。Windows 原生 Toast 走同一条记账路径，`remove` 用 `ToastNotificationManager.History.Remove(tag, group, aumid)`。
+- **助手可以按 id 撤回**：`lib/mac-notify.js` 的 `POST /__dsh-notify-me/mac-notify` 新增 `{remove: id}` 分支；`macos/DSHNotify.swift` 收到 `--remove <id>` 时调用 `removeDeliveredNotifications(withIdentifiers:)` 后退出。`--id` 为空时仍回落 UUID，旧助手没有这两个参数也不会被打坏（撤回失败只是留在通知中心，不影响提醒）。
+- **macOS 路由测试不再依赖 POSIX shell**：原测试用 `#!/bin/sh` 桩当助手可执行文件，Windows CI 上 `spawn` 不认 shebang，恰是 Codex 在 #32 上标出的 P1。`mountMacNotify` 现在接受可注入的 `deps`（`spawn` / `execFile` / `clickFile`），测试用假 `spawn` + 普通空文件当助手，任何平台都跑；`smoke/win-toast-test.mjs` 同样用假 `spawn` 驱动 `reg.exe` / `powershell.exe`。
+
+### 变更
+
+- **设置页总开关的说明补上兜底**：中文「关闭后不向任何外部端点发送，页面关闭后的宿主兜底也一样。」、英文同样加一句，原先那句只描述页面自己。
+- **健康探针新增 `pageExternal`**：报出页面最近一次汇报的开关（没报过是 `null`）。「兜底怎么不推了」这类问题，答案就在这里。
+- **macOS 桌面端不再依赖页面通知权限**：路由可用时提示音仍由页面合成，只有「系统通知音」模式交给 macOS。
+- **未注册原生路由的平台行为不变**：Linux、Web、助手未编译、`winToast` 关掉时都退回原来的页面通知；macOS 审批通知仍不带快捷裁决按钮，Windows 桌面端改由宿主 Toast 提供按钮。
+- **设置页文案按通道分流**：「审批通知上直接裁决」的说明、「试一试」的反馈、「回到页面就收起」的边界都写明 Web 有按钮、Windows 桌面端有按钮、macOS 桌面端没有；`bridgeOffDesktop` 同样按通道说清。
+- **原生通知与页面通知共用同一套开关**：`keepOnReturn` / 三种「自动消失」对宿主发出的通知同样生效；`debug()` 新增 `winNative` / `winNativeLast`。
+
+### 测试
+
+- `smoke/host-fallback-test.mjs` 新增两节：总开关关闭后两种提醒都不推出、打开后恢复、「需要你 / 回复完成」各自只静音自己那一类、被压下的审批不烧 id、页面从没报过开关时仍然推送。
+- `smoke/page-bridge-test.mjs` 新增：`createPresence` 的 `externalAllowed()` 语义（未报告 → 放行、总开关 → 全静音、分项 → 只静音自己、半截报告 → 保留上一次、释放后仍记得），以及心跳里 `external` 字段的容错。
+- `smoke/smoke-test.cjs`：心跳体改为 `{alive, external, language, muted}`，释放体为 `{alive, external, language}`；新增「改开关立即补一次心跳」；webhook 计数视图改为屏蔽整条 host-bridge 路由（探测、心跳、释放都算宿主协调，不算投递）；`keepOnReturn` 打开后回到页面不再收起残留通知。
+- `smoke/mac-notify-test.mjs` 重写：`mountMacNotify` 注入假 `spawn` / `execFile` 与临时 `clickFile`，助手只是普通文件、无需可执行位；覆盖未在 macOS 桌面宿主时不注册、缺助手时 `enabled:false` 与 `501`、探针、`405` / `403` / `400`、传入参数含 `--id` / `--sound`、`{remove:id}` 走撤回、点击回传只被取走一次。
+- 新增 `smoke/win-toast-test.mjs`：Windows 桌面门控、探针与 `enabled`、`405` / `403` / `501` / `400`、审批 payload（AUMID / tag / 标题 / 按钮 token / 文案）与 base64 传递、`HKCU\Software\Classes\dsh-notify-me` 的三条注册命令、协议动作单次绑定审批 key、`open` 动作带会话、token 过期、`{remove}` 走 `-RemoveTag`。用假 `spawn` 驱动 `reg.exe` / `powershell.exe`，不需要真宿主。
+- `npm test` 现在跑八套：上面这些加上原有的 host-route / page-bridge / host-fallback / relay / cordis-host，`smoke/smoke-test.cjs` 末尾断言 `api.version` 与 `package.json` 一致（1.19.0）。
+
+### 文档
+
+- README 中英的心跳契约更新为 `{alive, language, muted, external}`，并重写「心跳不带页面的推送开关」那段立场：可见性 / 闲置那类启发式仍然不带（宿主看不见，只照做一半会得到谁也说不清的规则），但用户亲手写进配置的开关与静音列表一样，宿主照它执行就是页面自己的意思。
+- README 中英新增「Windows 桌面端怎么发带按钮的通知」一节；「macOS 桌面端怎么发系统通知」补上原生通知参与收起 / 自动消失、启动时排队的等待会重放、助手 `--id` / `--remove`；顶部导读、提醒渠道表、已知限制与开发自检的测试清单同步。
+- `docs/console-config.md` / `.en.md` 补 `winToast`（profile patch 层配置，`{enabled:false}` 关掉宿主原生审批 Toast）与 `debug().winNative` / `winNativeLast`。
+- `cordis.patch.yml` 补 `winToast` 配置行与注释；`docs/listing.md` 的 `latest` 更新到 1.19.0。
+- 设置页截图按 1.19.0 重拍：中文 592×1170、英文 592×1188（比 1.18.0 多「前台也提醒（一键）」与「回到页面也保留提醒」两行，页脚版本号已是 `dsh-notify-me v1.19.0`），`docs/README.md` 的尺寸表与版本标注同步更新。
+
+## [1.18.0] — 2026-11-08
+
+回应 [#26](https://github.com/chromoany/dsh-notify-me/issues/26)：会话行悬停时那两个图标已经挤到标题了——铃铛可以关掉，右键菜单里也放一个同样能用的。
+
+### 新增
+
+- **会话右键菜单也能静音**：右键点侧边栏的会话，菜单里多一行「静音此会话的提醒」/「取消静音，恢复此会话的提醒」，图标与按下状态跟悬停铃铛一致，点完菜单自动收起。它注在宿主旧的 `sidebar.workspaces.session.menu.item` 槽位（渲染在「归档」一行之前），优先用宿主自带的 `MenuItemButton`，看起来跟内置菜单行一样；宿主没有这个平台模块时回落成插件自己的 `role="menuitem"` 按钮。触摸设备本来就不显示悬停条，这一行是它们唯一的静音入口。
+- **悬停铃铛可以关掉**：设置页「会话静音」卡片顶部新增开关「悬停时显示静音按钮」（配置键 `muteRowButton`，默认开）。关掉后未静音的会话悬停时不再出铃铛，改用右键菜单；已静音的会话仍然保留这枚铃铛——它在那里既是状态提示，也是一键取消静音的入口；标题前那个划掉的铃铛不受影响。手改的配置值不是布尔时回落默认，而不是悄悄变成关闭。
+
+### 修复
+
+- **刷新后静音列表不再被清空**：`cleanMutedSessions` 的两个上限（`MUTED_MAX` / `MUTED_ID_MAX`）原本声明在 `readConfig()` 之后，而 `readConfig()` 在工厂初始化时就执行——那时两个上限还是 `undefined`，`out.length < undefined` 恒假，存过的静音 id 在启动时被整列表剪空。于是刷新页面后静音看上去还在（设置页读存储能数出来），实际提醒照发，直到下一次改设置重新读一遍存储才「想起来」。现在两个上限移到 `readConfig()` 之前，静音真正跨刷新保留；这是 1.16.0 起就存在的缺陷，与 [#26](https://github.com/chromoany/dsh-notify-me/issues/26) 同一片代码，一并修掉。
+
+### 测试
+
+- `smoke/smoke-test.cjs` 的 `mutedSessionsUi` 扩写：两种语言的新文案、菜单槽位注入与注册、回退按钮的 `role="menuitem"` 与点击后经 `useMenuOpenState` 收起菜单、静音/取消静音往返、开关默认开、关掉后未静音行不渲染而静音行保留铃铛、标题前标记仍在、开关点击写回、非布尔值回落默认；卡片计数与一键恢复照旧。启动时从存储读静音列表这条路径也由这个用例覆盖（关掉悬停铃铛的页面直接按存储里的静音 id 渲染行尾铃铛）。
+
+### 文档
+
+- README 中英「静音某些对话」补上右键菜单入口与「悬停时显示静音按钮」开关，边界条件说明菜单行依赖宿主旧菜单槽位、悬停铃铛关掉后的表现；`docs/listing.md` 的 `latest` 更新到 1.18.0。
+
 ## [1.17.0] — 2026-10-29
 
 回到页面，还挂着的通知立刻收起；三种「自动消失」设置从此只约束定时关闭。
@@ -403,10 +993,16 @@ All notable changes to **dsh-notify-me** are documented here.
 - 说明文案同步：系统通知那行直说「桌面端这类通知没有按钮」，浮层那行直说「与上面二选一」；`bridgeOffDesktop` 改成指路——桌面端要按钮就切到浮层，并点明宿主缺 `allowServiceWorkers`。
 - `api.debug()` 新增 `channel` 字段。
 
+### 兼容性
+
+- 适配 `0.2.1-rc.2`（当前 npm latest）：隔离 `DSH_HOME` 起 `dsh web`，启动页 70 个条目里插件排第 59、`application` 批，三个注入目标都在它前面且解析正常；`/plugins/??dsh-notify-me/client.js&rev=…` 返回 1.7.0 构建（140,153 B）；无头 Chromium 载入页面后 `apply` 执行，`window.__dshNotifyMe.debug()` 报 `uiSession: bound`、来源 `sessionStatus`。宿主侧公共 store 与 `0.2.0-rc.2` 同形（`sessionStatus`、`retainedBy.mainView`、`uiWorkspace.openSession()`），**不需要改代码**。
+- `package.json` 的 `dsh.compatibility.dshReleases` 补 `0.2.1-rc.2`。`0.2.1-rc.2` 的宿主已不再读取该字段（安装门控只看 `peerDependencies` 与 `engines`），它现在只是给人看的记录。
+- README（中英）同步：徽章、实测版本句、代际表、两坑段落与已知限制都补上 `0.2.1-rc.2`。
+
 ### 测试
 
 - 冒烟：两个单选互斥的持久化、老配置迁移、切频道时图层清理、两种渠道各自只发一条、带按钮卡片 18 秒自收（用可控 `setTimeout` 捕获定时器）。
-- `npm test` 两套件（`smoke-test.cjs` / `cordis-host-test.mjs`）全过。
+- `npm test` 两套件（`smoke-test.cjs` / `cordis-host-test.mjs`）全过；另在 `0.2.1-rc.2` 的 cordis 4.0.5 上复核同一批用例。
 
 ## [1.9.5] — 2026-10-20
 
@@ -472,15 +1068,6 @@ All notable changes to **dsh-notify-me** are documented here.
 ### 测试
 
 - `npm test` 两套件通过；另用真 bundle + 合成宿主面板（`data-shortcut-modal="settings"`、`button.navCell > svg + span.navLabel`）在无头 Chromium 里验证：三行导航里只有「通知提醒」变成铃铛（`data-dnm-nav="1"`、三条 shape），另外两行保持齿轮，图标 class 未丢。
-## [Unreleased]
-
-### 兼容性
-- 适配 `0.2.1-rc.2`（当前 npm latest）：隔离 `DSH_HOME` 起 `dsh web`，启动页 70 个条目里插件排第 59、`application` 批，三个注入目标都在它前面且解析正常；`/plugins/??dsh-notify-me/client.js&rev=…` 返回 1.7.0 构建（140,153 B）；无头 Chromium 载入页面后 `apply` 执行，`window.__dshNotifyMe.debug()` 报 `uiSession: bound`、来源 `sessionStatus`。宿主侧公共 store 与 `0.2.0-rc.2` 同形（`sessionStatus`、`retainedBy.mainView`、`uiWorkspace.openSession()`），**不需要改代码**。
-- `package.json` 的 `dsh.compatibility.dshReleases` 补 `0.2.1-rc.2`。`0.2.1-rc.2` 的宿主已不再读取该字段（安装门控只看 `peerDependencies` 与 `engines`），它现在只是给人看的记录。
-- README（中英）同步：徽章、实测版本句、代际表、两坑段落与已知限制都补上 `0.2.1-rc.2`。
-
-### 测试
-- `npm test` 两套件在 0.2.1-rc.2 的 cordis 4.0.5 上通过（`smoke/smoke-test.cjs` 与真 cordis 腿 `smoke/cordis-host-test.mjs`）。
 
 ## [1.9.0] — 2026-10-20
 

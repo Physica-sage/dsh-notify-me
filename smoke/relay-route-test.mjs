@@ -50,10 +50,15 @@ function bootRelay(relayOver) {
     const off = fn();
     return () => { if (typeof off === 'function') off(); };
   };
+  const { allowedOrigins, sessionQuery, ...relayFields } = relayOver;
   const ctx = {
     logger: { info() {}, warn(message) { warnings.push(String(message)); } },
     on() { return () => {}; },
     effect,
+    // The completion-snippet fallback reads the conversation through the host's
+    // session-query service; a boot without one (every case before 3e) must keep
+    // forwarding the page's own body untouched.
+    get(service) { return service === 'sessionQuery' ? sessionQuery : undefined; },
     inject(_services, cb) {
       cb({
         effect,
@@ -67,7 +72,6 @@ function bootRelay(relayOver) {
       });
     },
   };
-  const { allowedOrigins, ...relayFields } = relayOver;
   host.apply(ctx, {
     allowedOrigins,
     gateway: { target: relayOver.gatewayTarget === undefined ? TARGET : relayOver.gatewayTarget, credentialsFile: relayOver.credentialsFile },
@@ -221,6 +225,190 @@ try {
     assert(forwarded.type === 'info', 'the type is the fixed info, got ' + forwarded.type);
     assert(forwarded.tag === undefined, 'the page tag is never forwarded (Apprise would answer 424)');
     assert(Object.keys(forwarded).length === 3, 'nothing else is forwarded, got ' + Object.keys(forwarded).join(','));
+    globalThis.fetch = realFetch;
+  }
+
+  // 3b) A `bodyTemplate` replaces the Apprise shape with the gateway's own
+  // schema (an own push service with different field names). Placeholder values
+  // are JSON-escaped, so quotes and newlines in a title cannot break the body.
+  {
+    const calls = captureFetch(() => ({ status: 200, text: '{"ok":true}' }));
+    const relay = bootRelay({
+      target: TARGET,
+      credentialsFile: '',
+      headers: { authorization: 'Bearer fn_push_test' },
+      bodyTemplate: JSON.stringify({
+        channel_ids: ['01a1c71d-fd93-731a-ad0e-e72fd39cf629'],
+        title: '{{title}}',
+        content: '{{text}}',
+      }),
+    });
+    const posted = await call(relay.route(RELAY), { method: 'POST', body: eventBody({ title: 'say "hi"\nnow' }) });
+    assert(posted.status === 200 && posted.body.ok === true,
+      'a templated delivery answers 200 (got ' + posted.status + ' ' + JSON.stringify(posted.body) + ')');
+    const forwarded = JSON.parse(calls[0].body);
+    assert(Array.isArray(forwarded.channel_ids) && forwarded.channel_ids[0] === '01a1c71d-fd93-731a-ad0e-e72fd39cf629',
+      'the template keeps its own fields, got ' + JSON.stringify(forwarded));
+    assert(forwarded.title === 'say "hi"\nnow',
+      'quotes and newlines survive JSON escaping, got ' + JSON.stringify(forwarded.title));
+    assert(forwarded.content === 'DSH · 回复完成 · atlas\natlas\n你刚才问：check the parser',
+      'the content placeholder renders the full text, got ' + JSON.stringify(forwarded.content));
+    assert(forwarded.type === undefined, 'the Apprise type field is not added to a templated body');
+    assert(calls[0].headers.authorization === 'Bearer fn_push_test',
+      'the credential still comes from the host side, got ' + calls[0].headers.authorization);
+    globalThis.fetch = realFetch;
+  }
+
+  // 3c) A template that cannot render a JSON object fails at boot, not on every
+  // alert: no route is registered, one warning names the reason, and the status
+  // reply (which reads relay.active) does not claim the relay is on.
+  {
+    captureFetch();
+    const relay = bootRelay({ target: TARGET, credentialsFile: '', bodyTemplate: '{"title": "{{title}}"' });
+    assert(relay.routes.filter((r) => r.path === RELAY).length === 0,
+      'a malformed bodyTemplate registers no route');
+    assert(relay.warnings.length === 1 && relay.warnings[0].includes('invalid-body-template'),
+      'and warns once with the reason, got ' + JSON.stringify(relay.warnings));
+    globalThis.fetch = realFetch;
+
+    const big = bootRelay({ target: TARGET, credentialsFile: '', bodyTemplate: '{"t":"' + 'x'.repeat(17 * 1024) + '"}' });
+    assert(big.routes.filter((r) => r.path === RELAY).length === 0,
+      'a bodyTemplate over 16 KiB registers no route');
+    assert(big.warnings.length === 1 && big.warnings[0].includes('template-too-large'),
+      'and warns once with the size reason, got ' + JSON.stringify(big.warnings));
+    globalThis.fetch = realFetch;
+  }
+
+  // 3d) The template cap bounds the template, not the rendered body: a template
+  // that repeats `{{text}}` is refused once the rendered body would exceed the
+  // 256 KiB cap, instead of handing the gateway a body that grew out of one
+  // 60 KiB event.
+  {
+    const calls = captureFetch();
+    const relay = bootRelay({
+      target: TARGET,
+      credentialsFile: '',
+      bodyTemplate: JSON.stringify({ chunks: Array(12).fill('{{text}}') }),
+    });
+    const posted = await call(relay.route(RELAY), { method: 'POST', body: eventBody({ text: 'x'.repeat(60 * 1024) }) });
+    assert(posted.status === 500 && posted.body.reason === 'rendered-body-too-large',
+      'an amplified templated body is refused (got ' + posted.status + ' ' + JSON.stringify(posted.body) + ')');
+    assert(calls.length === 0, 'and nothing is sent (got ' + calls.length + ')');
+    globalThis.fetch = realFetch;
+  }
+
+  // 3e) A completion whose page body is the conversation label alone (0.1.6+
+  // hosts carry no message nodes in their snapshot, so the page cannot caption
+  // it) is completed from the session log: the host reads the last assistant
+  // text, keeps its newlines — a markdown `##` heading or `- ` list item only
+  // reads as one from the line start — and `relay.snippetLimit` bounds it. A
+  // page body that already carries a second line is left alone, and only
+  // `done` is completed: an attention alert's body is written by the page.
+  {
+    const events = [
+      { type: 'user/message', data: { message: { content: [{ type: 'text', text: '问一句' }] } } },
+      {
+        type: 'assistant/message',
+        data: { message: { content: [
+          { type: 'reasoning', text: '想一下' },
+          { type: 'text', text: '## 标题\n\n- 第一项\n- 第二项' },
+        ] } },
+      },
+    ];
+    const sessionQuery = { readSession: async () => ({ events }) };
+    const template = JSON.stringify({ title: '{{title}}', content: '{{text}}' });
+    const completionBody = { body: 'atlas', text: 'DSH · 回复完成 · atlas\natlas' };
+
+    const calls = captureFetch();
+    const relay = bootRelay({ target: TARGET, credentialsFile: '', bodyTemplate: template, sessionQuery });
+    await call(relay.route(RELAY), { method: 'POST', body: eventBody(completionBody) });
+    const completed = JSON.parse(calls[0].body);
+    assert(completed.content === 'DSH · 回复完成 · atlas\n## 标题\n\n- 第一项\n- 第二项',
+      'the completion body is filled from the session log with its newlines, got ' + JSON.stringify(completed.content));
+    globalThis.fetch = realFetch;
+
+    const longEvents = [
+      { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: 'x'.repeat(200) }] } } },
+    ];
+    const limitedCalls = captureFetch();
+    const limited = bootRelay({
+      target: TARGET,
+      credentialsFile: '',
+      bodyTemplate: template,
+      // Below the 100-character floor on purpose: the excerpt must be bounded by
+      // the floor rather than by the configured 5.
+      snippetLimit: 5,
+      sessionQuery: { readSession: async () => ({ events: longEvents }) },
+    });
+    await call(limited.route(RELAY), { method: 'POST', body: eventBody(completionBody) });
+    const bounded = JSON.parse(limitedCalls[0].body);
+    assert(bounded.content === 'DSH · 回复完成 · atlas\n' + 'x'.repeat(100) + '\u2026',
+      'relay.snippetLimit bounds the excerpt, got ' + JSON.stringify(bounded.content));
+    globalThis.fetch = realFetch;
+
+    const labelledCalls = captureFetch();
+    const labelled = bootRelay({ target: TARGET, credentialsFile: '', bodyTemplate: template, sessionQuery });
+    await call(labelled.route(RELAY), {
+      method: 'POST',
+      body: eventBody({ body: 'atlas\n你刚才问：check the parser', text: 'DSH · 回复完成 · atlas\natlas\n你刚才问：check the parser' }),
+    });
+    const kept = JSON.parse(labelledCalls[0].body);
+    assert(kept.content === 'DSH · 回复完成 · atlas\natlas\n你刚才问：check the parser',
+      'a page body that already carries a caption is never overwritten, got ' + JSON.stringify(kept.content));
+    globalThis.fetch = realFetch;
+
+    const attentionCalls = captureFetch();
+    const attention = bootRelay({ target: TARGET, credentialsFile: '', bodyTemplate: template, sessionQuery });
+    await call(attention.route(RELAY), {
+      method: 'POST',
+      body: eventBody({ event: 'attention', body: 'atlas', text: 'DSH · 需要你\natlas' }),
+    });
+    const untouched = JSON.parse(attentionCalls[0].body);
+    assert(untouched.content === 'DSH · 需要你\natlas',
+      'only a completion is completed, got ' + JSON.stringify(untouched.content));
+    globalThis.fetch = realFetch;
+  }
+
+  // 3f) Two refusals around that fill. `relay.snippetLimit: 0` turns it off, for
+  // an operator who wants only the label to leave the machine. A request that
+  // arrives on a public name — a tunnel or reverse proxy fronting the host —
+  // still forwards the page's own payload, but it never reads the session log:
+  // the payload names the session, so answering it would turn the relay into a
+  // read-any-session endpoint for whoever can reach the path.
+  {
+    const template = JSON.stringify({ title: '{{title}}', content: '{{text}}' });
+    const completionBody = { body: 'atlas', text: 'DSH · 回复完成 · atlas\natlas' };
+    const sessionQuery = {
+      readSession: async () => ({
+        events: [{ type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '不该被读到' }] } } }],
+      }),
+    };
+
+    const offCalls = captureFetch();
+    const off = bootRelay({ target: TARGET, credentialsFile: '', bodyTemplate: template, snippetLimit: 0, sessionQuery });
+    await call(off.route(RELAY), { method: 'POST', body: eventBody(completionBody) });
+    const offBody = JSON.parse(offCalls[0].body);
+    assert(offBody.content === 'DSH · 回复完成 · atlas\natlas',
+      'relay.snippetLimit 0 keeps the label-only body, got ' + JSON.stringify(offBody.content));
+    globalThis.fetch = realFetch;
+
+    const publicCalls = captureFetch();
+    const tunnelled = bootRelay({
+      target: TARGET,
+      credentialsFile: '',
+      bodyTemplate: template,
+      allowedOrigins: ['https://dsh.example.com'],
+      sessionQuery,
+    });
+    const answer = await call(tunnelled.route(RELAY), {
+      method: 'POST',
+      headers: { host: 'dsh.example.com' },
+      body: eventBody(completionBody),
+    });
+    assert(answer.status === 200, 'a public name listed in allowedOrigins still forwards, got ' + answer.status);
+    const publicBody = JSON.parse(publicCalls[0].body);
+    assert(publicBody.content === 'DSH · 回复完成 · atlas\natlas',
+      'a request on a public name forwards the page body without reading the log, got ' + JSON.stringify(publicBody.content));
     globalThis.fetch = realFetch;
   }
 
@@ -399,7 +587,33 @@ try {
     globalThis.fetch = realFetch;
   }
 
-  console.log('relay route OK: probe, gate, 405/413/400/503, payload mapping, 200/502, single retry');
+  // 10) The gate keeps other machines out; the throttle is for this page. A
+  // loop in the injected page would otherwise become one real gateway
+  // notification per request. Local callers share one socket address, so one
+  // bucket covers them: the request past the allowance is refused before its
+  // body is read, and a refused request neither forwards nor reopens the bucket.
+  {
+    const calls = captureFetch(() => ({ status: 200, text: 'Sent (1/1)' }));
+    const relay = bootRelay({ target: TARGET, credentialsFile: credFile });
+    const handle = relay.route(RELAY);
+    let refused = null;
+    for (let i = 0; i < 61; i += 1) {
+      const answer = await call(handle, { method: 'POST', body: eventBody() });
+      if (answer.status === 429) refused = answer;
+    }
+    assert(calls.length === 60, 'exactly the allowance reaches the gateway (got ' + calls.length + ')');
+    assert(refused !== null && refused.body.reason === 'rate-limited',
+      'the request past the allowance answers 429 rate-limited (got ' + JSON.stringify(refused) + ')');
+    assert(relay.warnings.some((message) => message.includes('dropping forwards')),
+      'and the host says once why it is dropping them, got ' + JSON.stringify(relay.warnings));
+    const again = await call(handle, { method: 'POST', body: eventBody() });
+    assert(again.status === 429 && again.body.reason === 'rate-limited',
+      'the bucket stays closed for the rest of the window (got ' + again.status + ' ' + JSON.stringify(again.body) + ')');
+    assert(calls.length === 60, 'nothing more is forwarded (got ' + calls.length + ')');
+    globalThis.fetch = realFetch;
+  }
+
+  console.log('relay route OK: probe, gate, 405/413/400/503, payload mapping, 200/502, single retry, forward throttle');
 } finally {
   globalThis.fetch = realFetch;
   fs.rmSync(tempDir, { recursive: true, force: true });

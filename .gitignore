@@ -7,6 +7,7 @@ Thumbs.db
 temp/
 temp-*/
 AGENTS.md
+macos/DSH Notify.app/
 android/.gradle/
 android/**/build/
 android/local.properties

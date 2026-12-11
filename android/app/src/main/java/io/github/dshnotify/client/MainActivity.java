@@ -1,14 +1,14 @@
 package io.github.dshnotify.client;
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.View;
 import android.widget.*;
-import android.content.Intent;
-import android.net.Uri;
 import com.google.firebase.messaging.FirebaseMessaging;
+import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import org.json.JSONObject;
@@ -31,7 +31,8 @@ public final class MainActivity extends Activity {
     code = input(root, "服务器生成的一次性配对码（5 分钟内有效）", ""); code.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
     pair = button(root, "配对此设备", v -> pair());
     button(root, "同步设备 Token", v -> refreshToken());
-    button(root, "打开 DSH", v -> { try { String u = Links.base(prefs.paired() ? prefs.base() : url.getText().toString()); startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(u))); } catch (Exception e) { show("地址无效"); } });
+    button(root, "打开 DSH", v -> openDsh());
+    button(root, "选择打开方式", v -> chooseOpenTarget());
     button(root, "解除配对", v -> unpair());
     status = new TextView(this); status.setTextSize(16); root.addView(status); render();
     if (prefs.paired()) refreshToken();
@@ -39,7 +40,46 @@ public final class MainActivity extends Activity {
   private EditText input(LinearLayout root, String hint, String value) { EditText t = new EditText(this); t.setHint(hint); t.setText(value); t.setSingleLine(true); root.addView(t); return t; }
   private Button button(LinearLayout root, String text, View.OnClickListener onClick) { Button b = new Button(this); b.setText(text); b.setOnClickListener(onClick); root.addView(b); return b; }
   private void show(String text) { runOnUiThread(() -> { if (!isDestroyed()) { status.setText(text); pair.setEnabled(true); } }); }
-  private void render() { status.setText((prefs.paired() ? "已配对：" + prefs.name() + "\n" + prefs.base() : "尚未配对") + "\n" + prefs.status()); }
+  private String activeBaseOrEmpty() {
+    if (prefs.paired()) return prefs.base();
+    try { return Links.base(url.getText().toString()); } catch (Exception ignored) { return ""; }
+  }
+  private void openDsh() {
+    String target = activeBaseOrEmpty();
+    if (target.isEmpty()) { show("地址无效"); return; }
+    if (!WebAppLauncher.open(this, target, prefs.preferredPackage())) show("未找到可打开该地址的应用");
+  }
+  private void chooseOpenTarget() {
+    String target = activeBaseOrEmpty();
+    if (target.isEmpty()) { show("请先填写或配对有效的 HTTPS 地址"); return; }
+    List<WebAppLauncher.Target> targets = WebAppLauncher.resolveTargets(this, target);
+    String[] labels = new String[targets.size() + 1];
+    String[] packages = new String[targets.size() + 1];
+    labels[0] = "自动（优先独立桌面 Web 应用）";
+    packages[0] = "";
+    String current = prefs.preferredPackage();
+    int checked = 0;
+    for (int i = 0; i < targets.size(); i++) {
+      WebAppLauncher.Target item = targets.get(i);
+      labels[i + 1] = item.label + (item.webApp ? " · 桌面 Web 应用" : " · 浏览器");
+      packages[i + 1] = item.packageName;
+      if (current.equals(item.packageName)) checked = i + 1;
+    }
+    new AlertDialog.Builder(this)
+      .setTitle("选择通知打开方式")
+      .setSingleChoiceItems(labels, checked, (dialog, which) -> {
+        prefs.preferredPackage(packages[which]);
+        dialog.dismiss();
+        render();
+      })
+      .setNegativeButton("取消", null)
+      .show();
+  }
+  private void render() {
+    String header = prefs.paired() ? "已配对：" + prefs.name() + "\n" + prefs.base() : "尚未配对";
+    String route = WebAppLauncher.describeMode(this, activeBaseOrEmpty(), prefs.preferredPackage());
+    status.setText(header + "\n" + route + "\n" + prefs.status());
+  }
   private void pair() {
     final String base, pairing = code.getText().toString().trim(), deviceName = name.getText().toString().trim();
     if (prefs.paired()) { show("请先解除现有配对，再绑定其他服务器。"); return; }
